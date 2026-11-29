@@ -110,6 +110,22 @@ def test_route_rejects_foreign_project_before_execution(monkeypatch):
     assert exc.value.status_code == 404
 
 
+def test_direct_execution_requires_local_opt_in(monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.delenv("FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS", raising=False)
+    project_id, user_id = uuid4(), uuid4()
+    class DB:
+        async def execute(self, _):
+            return SimpleNamespace(scalar_one_or_none=lambda: project_id)
+    def forbidden(**kwargs):
+        pytest.fail("Direct execution must not reach Docker without local opt-in")
+    monkeypatch.setattr(routes, "execute_project_tests", forbidden)
+    payload = routes.ProjectTestRequest(expected_snapshot_id=uuid4(), runner="pytest", approval="run")
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes.run_project_tests(project_id, payload, SimpleNamespace(id=user_id), DB()))
+    assert exc.value.status_code == 409
+
+
 def test_route_requires_approval_and_rejects_host_paths():
     from pydantic import ValidationError
     with pytest.raises(ValidationError):

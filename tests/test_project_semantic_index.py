@@ -75,14 +75,18 @@ def test_successful_index_marks_receipt_only_after_upsert(tmp_path):
         persist_directory = tmp_path
         embedding_model = "fake:local"
 
-        def get_workspace_file_paths(self, *, workspace_root):
-            return {"app/a.py"}
+        ids = []
+
+        def get_workspace_chunk_ids(self, *, workspace_root):
+            return list(self.ids)
 
     class FakeService:
         vector_store = Store()
 
         async def index_documents(self, documents):
             assert len(documents) == 1
+            self.vector_store.ids = [indexing.create_chunk_id(chunk)
+                for document in documents for chunk in indexing.chunk_document(document)]
             return SimpleNamespace(chunks_processed=2, vectors_upserted=2,
                                    unchanged_files_skipped=0)
 
@@ -94,6 +98,9 @@ def test_successful_index_marks_receipt_only_after_upsert(tmp_path):
     assert indexing.is_snapshot_index_ready(service, user, project, snapshot, "digest", 1)
     assert not indexing.is_snapshot_index_ready(service, user, project, uuid4(), "digest", 1)
     assert not indexing.is_snapshot_index_ready(service, user, project, snapshot, "different", 1)
+    # A receipt alone is insufficient when vectors have disappeared.
+    service.vector_store.ids.clear()
+    assert not indexing.is_snapshot_index_ready(service, user, project, snapshot, "digest", 1)
 
 
 def test_failed_embedding_never_creates_receipt(tmp_path):

@@ -52,6 +52,10 @@ class SandboxError(Exception):
     """Sandbox creation or execution failed; no host execution is permitted."""
 
 
+class SandboxCleanupError(SandboxError):
+    """Container termination or removal has not been verified."""
+
+
 @dataclass(frozen=True)
 class SandboxResult:
     exit_code: int | None
@@ -203,12 +207,12 @@ def _verify_container_cleanup(name: str) -> None:
         )
 
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SandboxError(
+        raise SandboxCleanupError(
             "Sandbox cleanup could not be verified."
         ) from exc
 
     if result.returncode == 0:
-        raise SandboxError(
+        raise SandboxCleanupError(
             "Sandbox container still exists after cleanup."
         )
 
@@ -221,7 +225,7 @@ def _verify_container_cleanup(name: str) -> None:
         "no such object" not in error
         and "no such container" not in error
     ):
-        raise SandboxError(
+        raise SandboxCleanupError(
             "Docker could not confirm sandbox removal."
         )
 
@@ -422,12 +426,21 @@ def _run_prepared_snapshot(
 
     finally:
         cleanup_error = None
+        # A failed heartbeat or an interrupted run must not leave a live CLI
+        # capable of starting a container after the final removal check.
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                cleanup_error = SandboxCleanupError("Docker client termination could not be verified.")
 
         try:
             _verify_container_cleanup(name)
 
         except SandboxError as exc:
-            cleanup_error = exc
+            cleanup_error = SandboxCleanupError("Sandbox cleanup could not be verified.")
+            cleanup_error.__cause__ = exc
 
         for thread in threads:
             thread.join(timeout=4)

@@ -17,7 +17,7 @@ from app.models.project_test_job import ProjectTestJob
 from app.services.project_snapshots import read_snapshot_manifest
 from app.services.test_execution.project_runner import (
     ProjectSnapshotChanged, ProjectTestConfigurationError,
-    ProjectTestUnavailable, execute_project_tests,
+    ProjectTestCleanupUnverified, ProjectTestUnavailable, execute_project_tests,
 )
 from app.services.test_execution.sandbox import MAX_OUTPUT_BYTES, SandboxError, _verify_container_cleanup
 
@@ -127,10 +127,34 @@ async def _finish(job_id: UUID, worker_id: str, result=None, *, status: str | No
         await db.commit()
 
 
+async def _mark_cleanup_pending(job_id: UUID, worker_id: str) -> None:
+    """Keep the active record and make it eligible for recovery immediately."""
+    async with SessionLocal() as db:
+        job = (await db.execute(select(ProjectTestJob).where(
+            ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
+            ProjectTestJob.status == "running",
+        ).with_for_update())).scalar_one_or_none()
+        if job is not None:
+            job.lease_expires_at = _now() - timedelta(seconds=1)
+            job.error_message = "Waiting for verified sandbox cleanup."
+            await db.commit()
+
+
+async def _has_running_job() -> bool:
+    # Single worker/single engine deployment: do not start more work while
+    # recovery is outstanding, including a previous process's live lease.
+    async with SessionLocal() as db:
+        return (await db.execute(select(ProjectTestJob.id).where(
+            ProjectTestJob.status == "running",
+        ).limit(1))).scalar_one_or_none() is not None
+
+
 async def process_once(worker_id: str | None = None) -> bool:
     """Recover one abandoned run or execute one approved job."""
     if await recover_expired():
         return True
+    if await _has_running_job():
+        return False
     worker_id = worker_id or uuid4().hex
     job_id = await claim_job(worker_id)
     if job_id is None:
@@ -177,6 +201,9 @@ async def process_once(worker_id: str | None = None) -> bool:
                       message="The approved project snapshot is no longer active.")
     except ProjectTestConfigurationError as exc:
         await _finish(job_id, worker_id, status="error", message=str(exc))
+    except ProjectTestCleanupUnverified:
+        logger.warning("Cleanup remains unverified for job %s", job_id)
+        await _mark_cleanup_pending(job_id, worker_id)
     except ProjectTestUnavailable:
         await _finish(job_id, worker_id, status="error",
                       message="Snapshot storage or the isolated test runtime is unavailable.")

@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 from app.services.workspace_ingestion import IngestedWorkspaceDocument
 from app.services.workspace_chunking import chunk_document
+from app.services.vector_store import create_chunk_id
 from app.services.workspace_indexing import WorkspaceIndexingService
 from app.services.project_snapshots import list_project_snapshot_ids
 
@@ -102,6 +103,10 @@ def _expected_receipt(
     }
 
 
+def _inventory_digest(ids: list[str] | set[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8")).hexdigest()
+
+
 def is_snapshot_index_ready(
     service: WorkspaceIndexingService, user_id: UUID, project_id: UUID,
     snapshot_id: UUID, manifest_sha256: str, file_count: int,
@@ -114,11 +119,21 @@ def is_snapshot_index_ready(
         recorded = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError):
         return False
-    if recorded != _expected_receipt(service, snapshot_id, manifest_sha256, file_count):
+    if not isinstance(recorded, dict):
+        return False
+    expected = _expected_receipt(service, snapshot_id, manifest_sha256, file_count)
+    if any(recorded.get(key) != value for key, value in expected.items()):
+        return False
+    # Old receipts cannot prove completeness; explicit re-confirmation upgrades
+    # them, reusing complete existing vectors without unnecessary embedding calls.
+    if recorded.get("receipt_version") != 2:
         return False
     namespace = snapshot_vector_namespace(service, user_id, project_id, snapshot_id)
     try:
-        return bool(service.vector_store.get_workspace_file_paths(workspace_root=namespace))
+        ids = service.vector_store.get_workspace_chunk_ids(workspace_root=namespace)
+        return (bool(ids) and len(ids) == recorded.get("chunk_count")
+                and len(ids) == len(set(ids))
+                and _inventory_digest(ids) == recorded.get("chunk_ids_sha256"))
     except Exception:
         return False
 
@@ -179,6 +194,20 @@ async def index_project_snapshot(
         unchanged += result.unchanged_files_skipped
         if progress is not None:
             await progress(processed, len(documents), embedded)
+    expected_ids = {create_chunk_id(chunk) for document in documents for chunk in chunk_document(document)}
+    actual_ids = service.vector_store.get_workspace_chunk_ids(workspace_root=namespace)
+    if not expected_ids or not expected_ids.issubset(actual_ids) or len(actual_ids) != len(set(actual_ids)):
+        raise ValueError("Semantic index vector inventory is incomplete or inconsistent")
+    # Remove only unexpected records from this exact snapshot namespace.
+    extra_ids = sorted(set(actual_ids) - expected_ids)
+    if extra_ids:
+        service.vector_store.delete_ids(extra_ids)
+        actual_ids = service.vector_store.get_workspace_chunk_ids(workspace_root=namespace)
+    if set(actual_ids) != expected_ids or len(actual_ids) != len(expected_ids):
+        raise ValueError("Semantic index vector inventory could not be verified")
+    receipt_data = _expected_receipt(service, snapshot_id, manifest_sha256, len(sources))
+    receipt_data.update(receipt_version=2, chunk_count=len(expected_ids),
+                        chunk_ids_sha256=_inventory_digest(expected_ids))
     receipt = _receipt_path(service, user_id, project_id, snapshot_id)
     receipt.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if receipt.is_symlink():
@@ -189,7 +218,7 @@ async def index_project_snapshot(
     try:
         with temporary.open("x", encoding="utf-8") as output:
             os.chmod(temporary, 0o600)
-            json.dump(_expected_receipt(service, snapshot_id, manifest_sha256, len(sources)), output)
+            json.dump(receipt_data, output)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, receipt)

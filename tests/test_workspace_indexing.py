@@ -221,6 +221,29 @@ def test_unchanged_document_skips_embedding_generation(
     assert vector_store.count() == original_vector_count
 
 
+def test_project_receipt_detects_and_repairs_partial_vectors(indexing_environment):
+    from uuid import uuid4
+    from app.services import project_semantic_index as semantic
+    service, store, provider = indexing_environment
+    user, project, snapshot = uuid4(), uuid4(), uuid4()
+    source = [("src/example.py", "".join(f"value_{i} = {i}\n" for i in range(900)))]
+    namespace = semantic.snapshot_vector_namespace(service, user, project, snapshot)
+    run(semantic.index_project_snapshot(service, user, project, snapshot, "digest", source))
+    original_ids = store.get_workspace_chunk_ids(workspace_root=namespace)
+    assert len(original_ids) > 1
+    assert semantic.is_snapshot_index_ready(service, user, project, snapshot, "digest", 1)
+    initial_batches = len(provider.document_batches)
+    run(semantic.index_project_snapshot(service, user, project, snapshot, "digest", source))
+    assert len(provider.document_batches) == initial_batches
+    store.delete_ids([original_ids[0]])
+    assert not semantic.is_snapshot_index_ready(service, user, project, snapshot, "digest", 1)
+    run(semantic.index_project_snapshot(service, user, project, snapshot, "digest", source))
+    assert set(store.get_workspace_chunk_ids(workspace_root=namespace)) == set(original_ids)
+    assert len(provider.document_batches) > initial_batches
+    assert semantic.is_snapshot_index_ready(service, user, project, snapshot, "digest", 1)
+    assert not semantic.is_snapshot_index_ready(service, uuid4(), project, snapshot, "digest", 1)
+
+
 def test_incremental_indexing_embeds_only_changed_documents(
     indexing_environment,
     tmp_path,

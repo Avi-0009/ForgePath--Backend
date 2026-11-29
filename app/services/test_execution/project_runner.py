@@ -35,6 +35,10 @@ class ProjectTestUnavailable(Exception):
     """Snapshot storage or the execution runtime is unavailable."""
 
 
+class ProjectTestCleanupUnverified(ProjectTestUnavailable):
+    """A job must remain tracked until the worker confirms sandbox cleanup."""
+
+
 # Development-process limit. A hosted worker needs independent admission control.
 _slots = threading.BoundedSemaphore(2)
 
@@ -149,6 +153,8 @@ def execute_project_tests(
                 )
         except (SnapshotConfigurationError, SnapshotValidationError, OSError, ValueError, KeyError) as exc:
             raise ProjectTestUnavailable("Project snapshot is unavailable or invalid.") from exc
+        except sandbox.SandboxCleanupError as exc:
+            raise ProjectTestCleanupUnverified("Isolated test cleanup could not be verified.") from exc
         except sandbox.SandboxError as exc:
             # Do not disclose host paths or Docker internals to callers.
             raise ProjectTestUnavailable("Isolated test runtime is unavailable.") from exc

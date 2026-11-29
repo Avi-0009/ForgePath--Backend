@@ -11,6 +11,9 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - default
+      - worker-private
     healthcheck:
       test:
         - CMD-SHELL
@@ -111,7 +114,13 @@ services:
       BREVO_SENDER_EMAIL: worker@example.com
     volumes:
       - forgepath_private_data:/var/lib/forgepath:ro
-      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ${FORGEPATH_WORKER_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+    networks:
+      - worker-private
     group_add:
       - ${DOCKER_SOCKET_GID:-0}
     read_only: true
@@ -174,6 +183,10 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+networks:
+  worker-private:
+    internal: true
 
 volumes:
   postgres_data:

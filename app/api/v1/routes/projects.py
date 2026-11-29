@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import get_current_user
 from app.db.session import get_db
 from app.models.project import Project
+from app.models.project_test_job import ProjectTestJob
 from app.models.user import User
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
 from app.services.project_snapshots import (
@@ -222,6 +223,17 @@ async def get_project(
     )
 
 
+async def _require_no_active_tests(db: AsyncSession, user_id: UUID, project_id: UUID) -> None:
+    # Caller holds the project row lock, serializing with job submission/claim.
+    active = (await db.execute(select(ProjectTestJob.id).where(
+        ProjectTestJob.project_id == project_id,
+        ProjectTestJob.user_id == user_id,
+        ProjectTestJob.status.in_(["queued", "running"]),
+    ).limit(1))).scalar_one_or_none()
+    if active is not None:
+        raise HTTPException(409, "Cancel or finish active Test Lab jobs before archiving or deleting this project.")
+
+
 # Update / archive project
 
 @router.patch(
@@ -240,7 +252,11 @@ async def update_project(
         db,
         project_id=project_id,
         user_id=current_user.id,
+        lock=payload.archive,
     )
+
+    if payload.archive:
+        await _require_no_active_tests(db, current_user.id, project_id)
 
     if payload.name is not None:
         project.name = payload.name
@@ -275,6 +291,7 @@ async def delete_project(
         lock=True,
     )
 
+    await _require_no_active_tests(db, current_user.id, project_id)
     async with index_lifecycle_lock:
         try:
             service = getattr(request.app.state, "workspace_indexing_service", None)

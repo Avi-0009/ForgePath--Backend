@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from dataclasses import asdict
 from datetime import datetime
 from typing import Annotated, Literal
@@ -68,6 +69,8 @@ async def run_project_tests(
     ))
     if found.scalar_one_or_none() is None:
         raise HTTPException(404, "Project not found or not ready.")
+    if os.getenv("FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS") != "1":
+        raise HTTPException(409, "Direct execution is disabled. Queue tests in the dedicated Test Lab worker.")
     # Do not retain a database connection for the full test runtime.
     await db.rollback()
     try:

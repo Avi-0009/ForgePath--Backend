@@ -177,17 +177,18 @@ class WorkspaceIndexingService:
                 )
             )
 
-            # Identical document: reuse its existing vectors.
-            if existing_document_sha256 == document.sha256:
-                unchanged_files_skipped += 1
-                continue
-
             chunks = chunk_document(document)
-
             existing_ids = self.vector_store.get_file_chunk_ids(
                 workspace_root=document.workspace_root,
                 relative_path=document.relative_path,
             )
+            expected_ids = {create_chunk_id(chunk) for chunk in chunks}
+            # A matching hash alone cannot prove that all chunks survived.
+            if (existing_document_sha256 == document.sha256
+                    and set(existing_ids) == expected_ids
+                    and len(existing_ids) == len(expected_ids)):
+                unchanged_files_skipped += 1
+                continue
 
             prepared_documents.append(
                 (

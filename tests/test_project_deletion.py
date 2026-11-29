@@ -51,8 +51,9 @@ def test_delete_unindexed_snapshot_without_embedding_provider(storage, monkeypat
     class DB:
         deleted = False
         committed = False
-        async def execute(self, _):
-            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(id=project))
+        async def execute(self, statement):
+            active_query = "project_test_jobs" in str(statement)
+            return SimpleNamespace(scalar_one_or_none=lambda: None if active_query else SimpleNamespace(id=project))
         async def delete(self, _):
             assert not (storage / "sources" / str(owner) / str(project)).exists()
             assert conversations.list_threads(owner, project, manifest.snapshot_id, manifest.sha256) == []
@@ -87,8 +88,9 @@ def test_sqlite_failure_retains_postgres_row_and_snapshot(storage, monkeypatch):
     owner, project = uuid4(), uuid4()
     store_snapshot(owner, project, SourceSnapshot(files=[{"relative_path": "main.py", "content": "print(1)"}]))
     class DB:
-        async def execute(self, _):
-            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(id=project))
+        async def execute(self, statement):
+            active_query = "project_test_jobs" in str(statement)
+            return SimpleNamespace(scalar_one_or_none=lambda: None if active_query else SimpleNamespace(id=project))
         async def delete(self, _):
             pytest.fail("Must retain project until cleanup completes")
     def fail(*_):

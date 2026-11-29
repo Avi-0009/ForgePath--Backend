@@ -158,6 +158,55 @@ def test_expired_lease_cleans_container_before_failing(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_cleanup_failure_preserves_job_for_recovery(tmp_path, monkeypatch):
+    from app.services.test_execution.project_runner import ProjectTestCleanupUnverified
+    from app.services.test_execution.sandbox import SandboxCleanupError
+    def execute(**kwargs):
+        raise ProjectTestCleanupUnverified("cleanup failed")
+    def fail(_):
+        raise SandboxCleanupError("engine unavailable")
+    monkeypatch.setattr(worker, "execute_project_tests", execute)
+    monkeypatch.setattr(worker, "_verify_container_cleanup", fail)
+
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project_id, source):
+            job = await queue(sessions, owner, project_id, source)
+            assert await worker.process_once("worker-local") is True
+            async with sessions() as db:
+                saved = await routes.get_job(project_id, job.id, owner, db)
+                assert saved.status == "running" and saved.finished_at is None
+                assert saved.lease_expires_at is not None
+            assert await worker.process_once("worker-local") is False
+            monkeypatch.setattr(worker, "_verify_container_cleanup", lambda _: None)
+            assert await worker.process_once("worker-local") is True
+            async with sessions() as db:
+                saved = await routes.get_job(project_id, job.id, owner, db)
+                assert saved.status == "error" and saved.finished_at is not None
+    asyncio.run(scenario())
+
+
+def test_active_job_blocks_project_removal(tmp_path, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from app.api.v1.routes import projects as project_routes
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project_id, source):
+            queued = await queue(sessions, owner, project_id, source)
+            async with sessions() as db:
+                with pytest.raises(HTTPException) as exc:
+                    await project_routes._require_no_active_tests(db, owner.id, project_id)
+                assert exc.value.status_code == 409
+                with pytest.raises(HTTPException) as deletion:
+                    await project_routes.delete_project(project_id, SimpleNamespace(), owner, db)
+                assert deletion.value.status_code == 409
+                with pytest.raises(HTTPException) as archival:
+                    await project_routes.update_project(project_id, project_routes.ProjectUpdateRequest(archive=True), owner, db)
+                assert archival.value.status_code == 409
+                await routes.cancel_job(project_id, queued.id, owner, db)
+                await project_routes._require_no_active_tests(db, owner.id, project_id)
+    asyncio.run(scenario())
+
+
 def test_expired_lease_stays_running_if_cleanup_cannot_be_verified(tmp_path, monkeypatch):
     from app.services.test_execution.sandbox import SandboxError
 

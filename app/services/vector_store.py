@@ -407,6 +407,14 @@ class ChromaVectorStore:
             ) from exc
 
     
+    def get_workspace_chunk_ids(self, *, workspace_root: str) -> list[str]:
+        """Return the complete vector ID inventory in a single namespace."""
+        try:
+            result = self._collection.get(where={"workspace_root": workspace_root}, include=[])
+            return list(result["ids"])
+        except Exception as exc:
+            raise VectorStoreOperationError("Could not retrieve workspace vector IDs.") from exc
+
     def get_workspace_file_paths(
         self,
         *,
