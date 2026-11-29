@@ -52,7 +52,10 @@ class LoginRequest(BaseModel):
     @field_validator("identifier")
     @classmethod
     def normalize_identifier(cls, value: str) -> str:
-        return value.strip().lower()
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("Username or email is required")
+        return normalized
 
 
 class UserResponse(BaseModel):
