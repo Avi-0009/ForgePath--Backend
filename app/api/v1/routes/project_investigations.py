@@ -19,7 +19,7 @@ from app.models.project import Project
 from app.models.user import User
 from app.schemas.code_review import CodeReviewFileResponse, CodeReviewRequest, ReviewMode
 from app.services.code_review import CodeReviewError, review_code
-from app.services.project_code_search import search_snapshot_sources
+from app.services.project_code_search import MAX_QUERY_CHARS, search_snapshot_sources
 from app.services.project_investigation_context import (
     has_nonempty_source_context,
     is_project_question,
@@ -40,6 +40,7 @@ class ProjectInvestigationRequest(BaseModel):
     relative_path: str = Field(min_length=1, max_length=1024)
     review_mode: ReviewMode = "general"
     task_description: str | None = Field(default=None, max_length=2000)
+    expected_snapshot_id: UUID
 
 
 class QuestionInvestigationRequest(BaseModel):
@@ -180,7 +181,9 @@ async def investigate_project_file(
     user: Annotated[User, Depends(get_current_user_with_usage_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> CodeReviewFileResponse:
-    _, sources = await _owned_sources(project_id, user, db)
+    manifest, sources = await _owned_sources(project_id, user, db)
+    if payload.expected_snapshot_id != manifest.snapshot_id:
+        raise HTTPException(409, "Project snapshot changed. Refresh the source files and try again")
     # Snapshot paths are POSIX relative paths. Reject traversal and ambiguous forms.
     path = payload.relative_path
     if (
@@ -198,10 +201,11 @@ async def investigate_project_file(
     if len(selected) > 100_000:
         raise HTTPException(413, "File exceeds the investigation limit")
 
+    related_query = (payload.task_description or "").strip() or path.replace("/", " ")
     related = await asyncio.to_thread(
         search_snapshot_sources,
         [(source_path, content) for source_path, content in sources if source_path != path],
-        payload.task_description or path.replace("/", " "),
+        related_query[:MAX_QUERY_CHARS],
         4,
     )
     context = "\n\n".join(
@@ -220,6 +224,14 @@ async def investigate_project_file(
         )
     except (AIProviderError, CodeReviewError) as exc:
         raise HTTPException(502, "AI provider could not complete the investigation") from exc
+
+    try:
+        current = await asyncio.to_thread(read_snapshot_manifest, user.id, project_id)
+    except (SnapshotConfigurationError, SnapshotValidationError, OSError, ValueError, KeyError) as exc:
+        raise HTTPException(503, "Project snapshot could not be rechecked") from exc
+    if (current is None or current.snapshot_id != manifest.snapshot_id
+            or current.sha256 != manifest.sha256):
+        raise HTTPException(409, "Project snapshot changed during investigation. Nothing was returned")
 
     return CodeReviewFileResponse(
         relative_path=path,

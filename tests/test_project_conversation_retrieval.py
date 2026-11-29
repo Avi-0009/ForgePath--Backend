@@ -49,6 +49,23 @@ def test_general_question_selects_entry_configuration_and_relationships():
     assert result["graph_edges"] >= 2
 
 
+def test_conversational_codebase_overview_question_has_usable_context():
+    sources = [
+        ("package.json", '{"scripts":{"dev":"vite"}}'),
+        ("src/main.tsx", "import App from './App'\nrender(<App />)"),
+        ("src/App.tsx", "export const App = () => <main>ForgePath</main>"),
+    ]
+    result = build_investigation_context(
+        sources,
+        "Can you please check this codebase and tell me what are these codes about? "
+        "Like what are we doing?",
+        5,
+    )
+    assert result["context_status"] == "ready"
+    assert result["files"]
+    assert "src/main.tsx" in {item["path"] for item in result["files"]}
+
+
 def test_empty_sources_return_explicit_empty_context_without_invented_files():
     result = build_investigation_context(
         [("src/empty.py", "  \n")], "Explain this codebase", 5,

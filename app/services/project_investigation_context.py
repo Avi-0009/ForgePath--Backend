@@ -55,6 +55,16 @@ _SOFTWARE_INTENT = {
     "overview", "performance", "project", "repository", "route", "security", "service",
     "source", "structure", "test", "tests", "workflow",
 }
+_ANALYSIS_INTENT = {
+    "analyze", "check", "debug", "describe", "detail", "details", "doing",
+    "explain", "find", "how", "inspect", "investigate", "overview", "review",
+    "tell", "understand", "what", "why", "work", "working",
+}
+_PROJECT_REFERENCE = {
+    "app", "application", "code", "codebase", "codes", "doing", "files",
+    "here", "it", "project", "repo", "repository", "source", "system", "this",
+    "these", "we",
+}
 _FOLLOW_UP_INTENT = {
     "above", "behavior", "caller", "calls", "failure", "file", "function",
     "detail", "details", "elaborate", "expand", "explain", "implementation",
@@ -146,17 +156,23 @@ def is_project_question(
 ) -> bool:
     """Conservatively keep this endpoint focused on the selected codebase."""
     words = set(_tokens(question))
-    terms = _query_terms(question) or words
-    source_match = _source_term_match(sources, terms)
     software_intent = bool(words & _SOFTWARE_INTENT)
-    contextual_broad_question = bool(words & {"it", "this"}) and bool(
-        words & {"does", "explain", "how", "what", "work"}
-    )
-    if words & _UNRELATED_INTENT and not software_intent and not source_match:
+    analysis_intent = bool(words & _ANALYSIS_INTENT)
+    contextual_project_question = bool(words & _PROJECT_REFERENCE) and analysis_intent
+    unrelated_intent = bool(words & _UNRELATED_INTENT)
+
+    # General-purpose requests stay out even when a word happens to occur in
+    # source. A real software-analysis request such as "why does the weather
+    # route fail?" remains valid because it has both software and analysis intent.
+    if unrelated_intent and not (software_intent and analysis_intent):
         return False
-    if software_intent or source_match or contextual_broad_question:
+    if software_intent or contextual_project_question:
         return True
-    return has_history and bool(words & _FOLLOW_UP_INTENT)
+    if has_history and bool(words & _FOLLOW_UP_INTENT):
+        return True
+
+    terms = _query_terms(question) or words
+    return not unrelated_intent and _source_term_match(sources, terms)
 
 
 def _structural_role(path: str) -> tuple[float, str]:

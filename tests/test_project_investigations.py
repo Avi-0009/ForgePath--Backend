@@ -36,7 +36,9 @@ def test_foreign_project_is_hidden_before_snapshot_access(monkeypatch):
 
 def test_lists_only_snapshot_files(monkeypatch):
     user_id, project_id, snapshot_id = uuid4(), uuid4(), uuid4()
-    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda u, p: SimpleNamespace(snapshot_id=snapshot_id))
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda u, p: SimpleNamespace(
+        snapshot_id=snapshot_id, sha256="snapshot-sha",
+    ))
     monkeypatch.setattr(routes, "read_snapshot_sources", lambda u, p, s: [
         ("app/main.py", "print('ok')"), ("tests/test_app.py", "assert True"),
     ])
@@ -48,7 +50,9 @@ def test_lists_only_snapshot_files(monkeypatch):
 
 def test_review_requires_exact_snapshot_path_and_does_not_call_ai(monkeypatch):
     project_id, snapshot_id = uuid4(), uuid4()
-    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda u, p: SimpleNamespace(snapshot_id=snapshot_id))
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda u, p: SimpleNamespace(
+        snapshot_id=snapshot_id, sha256="snapshot-sha",
+    ))
     monkeypatch.setattr(routes, "read_snapshot_sources", lambda u, p, s: [("app/main.py", "print('ok')")])
 
     async def forbidden(*args, **kwargs):
@@ -58,7 +62,9 @@ def test_review_requires_exact_snapshot_path_and_does_not_call_ai(monkeypatch):
     for path, status in [("../app/main.py", 400), ("app/no.py", 404)]:
         with pytest.raises(HTTPException) as exc:
             asyncio.run(routes.investigate_project_file(
-                project_id, routes.ProjectInvestigationRequest(relative_path=path),
+                project_id, routes.ProjectInvestigationRequest(
+                    relative_path=path, expected_snapshot_id=snapshot_id,
+                ),
                 SimpleNamespace(id=uuid4()), FakeDB(project_id),
             ))
         assert exc.value.status_code == status
@@ -66,7 +72,9 @@ def test_review_requires_exact_snapshot_path_and_does_not_call_ai(monkeypatch):
 
 def test_review_uses_selected_source_and_bounded_related_context(monkeypatch):
     project_id, snapshot_id = uuid4(), uuid4()
-    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda u, p: SimpleNamespace(snapshot_id=snapshot_id))
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda u, p: SimpleNamespace(
+        snapshot_id=snapshot_id, sha256="snapshot-sha",
+    ))
     monkeypatch.setattr(routes, "read_snapshot_sources", lambda u, p, s: [
         ("app/main.py", "def run():\n    return True"),
         ("tests/test_main.py", "assert run()"),
@@ -79,9 +87,90 @@ def test_review_uses_selected_source_and_bounded_related_context(monkeypatch):
 
     monkeypatch.setattr(routes, "review_code", fake_review)
     result = asyncio.run(routes.investigate_project_file(
-        project_id, routes.ProjectInvestigationRequest(relative_path="app/main.py"),
+        project_id, routes.ProjectInvestigationRequest(
+            relative_path="app/main.py", expected_snapshot_id=snapshot_id,
+        ),
         SimpleNamespace(id=uuid4()), FakeDB(project_id),
     ))
     assert result.relative_path == "app/main.py"
     assert captured[0][0].code == "def run():\n    return True"
     assert result.review.summary == "Okay"
+
+
+def test_review_rejects_snapshot_mismatch_before_ai(monkeypatch):
+    project_id, snapshot_id = uuid4(), uuid4()
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(
+        snapshot_id=snapshot_id, sha256="snapshot-sha",
+    ))
+    monkeypatch.setattr(routes, "read_snapshot_sources", lambda *_: [
+        ("app/main.py", "print('ok')"),
+    ])
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("A stale request must not call AI")
+
+    monkeypatch.setattr(routes, "review_code", forbidden)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(routes.investigate_project_file(
+            project_id,
+            routes.ProjectInvestigationRequest(
+                relative_path="app/main.py", expected_snapshot_id=uuid4(),
+            ),
+            SimpleNamespace(id=uuid4()), FakeDB(project_id),
+        ))
+    assert error.value.status_code == 409
+
+
+def test_review_rechecks_snapshot_after_ai(monkeypatch):
+    project_id, snapshot_id = uuid4(), uuid4()
+    manifests = iter([
+        SimpleNamespace(snapshot_id=snapshot_id, sha256="old-sha"),
+        SimpleNamespace(snapshot_id=uuid4(), sha256="new-sha"),
+    ])
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: next(manifests))
+    monkeypatch.setattr(routes, "read_snapshot_sources", lambda *_: [
+        ("app/main.py", "print('ok')"),
+    ])
+
+    async def reviewed(*_args, **_kwargs):
+        return CodeReviewResponse(summary="Old snapshot", findings=[])
+
+    monkeypatch.setattr(routes, "review_code", reviewed)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(routes.investigate_project_file(
+            project_id,
+            routes.ProjectInvestigationRequest(
+                relative_path="app/main.py", expected_snapshot_id=snapshot_id,
+            ),
+            SimpleNamespace(id=uuid4()), FakeDB(project_id),
+        ))
+    assert error.value.status_code == 409
+
+
+def test_long_task_description_is_bounded_only_for_related_search(monkeypatch):
+    project_id, snapshot_id = uuid4(), uuid4()
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(
+        snapshot_id=snapshot_id, sha256="snapshot-sha",
+    ))
+    monkeypatch.setattr(routes, "read_snapshot_sources", lambda *_: [
+        ("app/main.py", "def run():\n    return True"),
+        ("app/helper.py", "def helper():\n    return True"),
+    ])
+    captured = []
+
+    async def reviewed(request, **_kwargs):
+        captured.append(request)
+        return CodeReviewResponse(summary="Reviewed", findings=[])
+
+    monkeypatch.setattr(routes, "review_code", reviewed)
+    description = "architecture " * 150
+    result = asyncio.run(routes.investigate_project_file(
+        project_id,
+        routes.ProjectInvestigationRequest(
+            relative_path="app/main.py", expected_snapshot_id=snapshot_id,
+            task_description=description,
+        ),
+        SimpleNamespace(id=uuid4()), FakeDB(project_id),
+    ))
+    assert result.review.summary == "Reviewed"
+    assert captured[0].task_description == description

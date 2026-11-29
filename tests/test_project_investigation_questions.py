@@ -99,12 +99,25 @@ def test_zero_lexical_match_still_returns_deterministic_nonempty_context():
 def test_question_scope_accepts_project_questions_and_rejects_general_chat():
     sources = [("src/billing.py", "def calculate_invoice():\n    return 1")]
     assert is_project_question("Explain what this codebase does", sources)
+    assert is_project_question(
+        "Can you please check this codebase and tell me what are these codes about? "
+        "Like what are we doing?",
+        sources,
+    )
     assert is_project_question("Give me an overview", sources)
     assert is_project_question("How does this work?", sources)
+    assert is_project_question("Can you tell me what we're doing here?", sources)
+    assert is_project_question("Can you describe these files?", sources)
     assert is_project_question("How is an invoice calculated?", sources)
     assert is_project_question("What calls that function?", sources, has_history=True)
     assert is_project_question("Can you explain that in more detail?", sources, has_history=True)
     assert not is_project_question("Write me a poem about the weather", sources)
+    assert not is_project_question("Write a poem about calculate_invoice", sources)
+
+
+def test_question_scope_allows_software_analysis_with_domain_words():
+    sources = [("src/weather.py", "def forecast_route():\n    raise RuntimeError")]
+    assert is_project_question("Why does the weather route fail?", sources)
 
 
 def test_preview_requires_ownership_and_never_calls_ai(monkeypatch):
