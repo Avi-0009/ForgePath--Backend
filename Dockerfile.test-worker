@@ -1,0 +1,18 @@
+FROM python:3.13-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+
+# Docker CLI exists only in this opt-in worker image, never the API image.
+RUN apt-get update && apt-get install -y --no-install-recommends docker.io \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN python -m pip install --no-cache-dir -r requirements.txt
+RUN groupadd --system --gid 10001 forgepath \
+    && useradd --system --uid 10001 --gid forgepath --home-dir /var/lib/forgepath forgepath \
+    && mkdir -p /var/lib/forgepath/snapshots \
+    && chown -R forgepath:forgepath /var/lib/forgepath \
+    && chmod 0700 /var/lib/forgepath /var/lib/forgepath/snapshots
+COPY --chown=forgepath:forgepath app/ ./app/
+USER forgepath
+CMD ["python", "-B", "-m", "app.services.test_execution.worker"]

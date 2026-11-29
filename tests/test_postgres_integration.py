@@ -166,6 +166,48 @@ async def test_project_test_jobs_concurrency(migrated_database, monkeypatch):
             await connection.execute(text("DELETE FROM users WHERE id = :id"), {"id": owner.id})
         await engine.dispose()
 
+
+@pytest.mark.anyio
+async def test_project_test_worker_claim_is_exclusive(migrated_database, monkeypatch):
+    """The dedicated PostgreSQL queue never gives one approval to two workers."""
+    import asyncio
+    from types import SimpleNamespace
+    from app.api.v1.routes import project_test_jobs as routes
+    from app.models.project import Project
+    from app.models.project_test_job import ProjectTestJob
+    from app.services.test_execution import worker
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(worker, "SessionLocal", sessions)
+    values = _user_values(prefix="worker")
+    owner = SimpleNamespace(id=values["id"])
+    project_id, snapshot_id = uuid4(), uuid4()
+    monkeypatch.setattr(routes, "read_snapshot_manifest",
+                        lambda *_: SimpleNamespace(snapshot_id=snapshot_id, sha256="b" * 64))
+    try:
+        async with engine.begin() as connection:
+            await _insert_user(connection, values)
+        async with sessions() as db:
+            db.add(Project(id=project_id, user_id=owner.id, name="Claim test", status="ready"))
+            await db.commit()
+        async with sessions() as db:
+            job = await routes.submit_job(project_id, routes.SubmitTestJob(
+                request_id=uuid4(), expected_snapshot_id=snapshot_id,
+                runner="pytest", approval="run",
+            ), owner, db)
+        claims = await asyncio.gather(worker.claim_job("claim-a"), worker.claim_job("claim-b"))
+        assert claims.count(job.id) == 1 and claims.count(None) == 1
+        async with sessions() as db:
+            saved = await db.get(ProjectTestJob, job.id)
+            assert saved.status == "running" and saved.lease_expires_at
+            assert saved.worker_id in {"claim-a", "claim-b"}
+        await worker._finish(job.id, saved.worker_id, status="error", message="Test cleanup")
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM users WHERE id = :id"), {"id": owner.id})
+        await engine.dispose()
+
 @pytest.mark.anyio
 async def test_postgres_connection(migrated_database):
     """Verify PostgreSQL accepts real queries."""

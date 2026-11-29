@@ -127,3 +127,44 @@ def test_route_requires_approval_and_rejects_host_paths():
 def test_real_project_snapshot_execution(project, runner, files):
     result = run(project, save(project, files), runner)
     assert result.status == "passed", result.stdout + "\n" + result.stderr
+
+
+@pytest.mark.skipif(os.getenv("FORGEPATH_DOCKER_TESTS") != "1", reason="Real Docker tests require explicit opt-in")
+@pytest.mark.parametrize("runner,files", [
+    ("pytest", {"test_worker.py": "def test_worker(): assert True\n"}),
+    ("npm", {"package.json": '{"scripts":{"test":"node --test"}}',
+             "worker.test.js": 'require("node:test")("ok", () => {});\n'}),
+    ("go", {"go.mod": "module example.com/test\n\ngo 1.23\n",
+            "worker_test.go": 'package example\nimport "testing"\nfunc TestWorker(t *testing.T) {}\n'}),
+])
+def test_real_worker_streams_snapshot_without_private_volume_mount(project, runner, files):
+    manifest = save(project, files)
+    result = project_runner.execute_project_tests(
+        user_id=project[0], project_id=project[1],
+        expected_snapshot_id=manifest.snapshot_id,
+        expected_snapshot_sha256=manifest.sha256,
+        runner=runner, timeout_seconds=60, streamed=True,
+        container_name=f"forgepath-job-{uuid4().hex}",
+    )
+    assert result.status == "passed", result.stdout + "\n" + result.stderr
+
+
+@pytest.mark.skipif(os.getenv("FORGEPATH_DOCKER_TESTS") != "1", reason="Real Docker tests require explicit opt-in")
+def test_real_worker_cancels_running_sandbox(project):
+    manifest = save(project, {"test_slow.py": "import time\ndef test_slow(): time.sleep(60)\n"})
+    heartbeats = 0
+
+    def heartbeat():
+        nonlocal heartbeats
+        heartbeats += 1
+
+    result = project_runner.execute_project_tests(
+        user_id=project[0], project_id=project[1],
+        expected_snapshot_id=manifest.snapshot_id,
+        expected_snapshot_sha256=manifest.sha256,
+        runner="pytest", timeout_seconds=90, streamed=True,
+        container_name=f"forgepath-job-{uuid4().hex}",
+        heartbeat=heartbeat, should_cancel=lambda: heartbeats >= 3,
+    )
+    assert result.status == "cancelled"
+    assert result.exit_code is None

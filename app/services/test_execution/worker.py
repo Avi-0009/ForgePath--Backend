@@ -1,0 +1,202 @@
+"""Dedicated, single-slot worker for approved project snapshot tests.
+
+Run separately from FastAPI. The worker alone needs access to a Docker engine.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+from sqlalchemy import or_, select
+
+from app.db.session import SessionLocal
+from app.models.project import Project
+from app.models.project_test_job import ProjectTestJob
+from app.services.project_snapshots import read_snapshot_manifest
+from app.services.test_execution.project_runner import (
+    ProjectSnapshotChanged, ProjectTestConfigurationError,
+    ProjectTestUnavailable, execute_project_tests,
+)
+from app.services.test_execution.sandbox import MAX_OUTPUT_BYTES, SandboxError, _verify_container_cleanup
+
+logger = logging.getLogger(__name__)
+LEASE_SECONDS = 30
+POLL_SECONDS = 2
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _container_name(job_id: UUID) -> str:
+    return f"forgepath-job-{job_id.hex}"
+
+
+def _bounded_output(value: str) -> tuple[str, bool]:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= MAX_OUTPUT_BYTES:
+        return value, False
+    return encoded[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore"), True
+
+
+async def recover_expired() -> bool:
+    """Fail an abandoned run only after its sandbox container is gone."""
+    async with SessionLocal() as db:
+        job = (await db.execute(select(ProjectTestJob).where(
+            ProjectTestJob.status == "running",
+            or_(ProjectTestJob.lease_expires_at.is_(None), ProjectTestJob.lease_expires_at < _now()),
+        ).order_by(ProjectTestJob.started_at).with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
+        if job is None:
+            return False
+        try:
+            await asyncio.to_thread(_verify_container_cleanup, _container_name(job.id))
+        except SandboxError:
+            logger.exception("Could not verify cleanup for expired test job %s", job.id)
+            await db.rollback()
+            return False
+        job.status = "cancelled" if job.cancel_requested_at is not None else "error"
+        job.error_message = None if job.cancel_requested_at is not None else (
+            "Worker stopped before the test result was saved. Submit a new approval to retry."
+        )
+        job.finished_at = _now()
+        job.lease_expires_at = None
+        await db.commit()
+        return True
+
+
+async def claim_job(worker_id: str) -> UUID | None:
+    async with SessionLocal() as db:
+        job = (await db.execute(select(ProjectTestJob).join(
+            Project, Project.id == ProjectTestJob.project_id,
+        ).where(
+            ProjectTestJob.status == "queued", Project.user_id == ProjectTestJob.user_id,
+        ).order_by(ProjectTestJob.created_at, ProjectTestJob.id)
+            .with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
+        if job is None:
+            return None
+        if job.cancel_requested_at is not None:
+            job.status = "cancelled"
+            job.finished_at = _now()
+        else:
+            job.status = "running"
+            job.started_at = _now()
+            job.worker_id = worker_id
+            job.lease_expires_at = _now() + timedelta(seconds=LEASE_SECONDS)
+        await db.commit()
+        return job.id if job.status == "running" else None
+
+
+async def _tick(job_id: UUID, worker_id: str) -> bool:
+    async with SessionLocal() as db:
+        job = (await db.execute(select(ProjectTestJob).where(
+            ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
+            ProjectTestJob.status == "running",
+        ).with_for_update())).scalar_one_or_none()
+        if job is None:
+            raise RuntimeError("Test job lease was lost.")
+        job.lease_expires_at = _now() + timedelta(seconds=LEASE_SECONDS)
+        cancelled = job.cancel_requested_at is not None
+        await db.commit()
+        return cancelled
+
+
+async def _finish(job_id: UUID, worker_id: str, result=None, *, status: str | None = None,
+                  message: str | None = None) -> None:
+    async with SessionLocal() as db:
+        job = (await db.execute(select(ProjectTestJob).where(
+            ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
+            ProjectTestJob.status == "running",
+        ).with_for_update())).scalar_one_or_none()
+        if job is None:
+            return
+        job.status = "cancelled" if job.cancel_requested_at is not None else (status or result.status)
+        job.finished_at = _now()
+        job.lease_expires_at = None
+        if result is not None:
+            stdout, stdout_cut = _bounded_output(result.stdout)
+            stderr, stderr_cut = _bounded_output(result.stderr)
+            job.exit_code = result.exit_code
+            job.duration_ms = result.duration_ms
+            job.stdout = stdout
+            job.stderr = stderr
+            job.stdout_truncated = result.stdout_truncated or stdout_cut
+            job.stderr_truncated = result.stderr_truncated or stderr_cut
+        job.error_message = message
+        await db.commit()
+
+
+async def process_once(worker_id: str | None = None) -> bool:
+    """Recover one abandoned run or execute one approved job."""
+    if await recover_expired():
+        return True
+    worker_id = worker_id or uuid4().hex
+    job_id = await claim_job(worker_id)
+    if job_id is None:
+        return False
+    async with SessionLocal() as db:
+        job = (await db.execute(select(ProjectTestJob).where(ProjectTestJob.id == job_id))).scalar_one()
+        user_id, project_id = job.user_id, job.project_id
+        snapshot_id, sha = job.snapshot_id, job.snapshot_sha256
+        runner, timeout = job.runner, job.timeout_seconds
+
+    try:
+        async with SessionLocal() as db:
+            project = (await db.execute(select(Project).where(
+                Project.id == project_id, Project.user_id == user_id,
+                Project.status == "ready",
+            ))).scalar_one_or_none()
+        manifest = await asyncio.to_thread(read_snapshot_manifest, user_id, project_id)
+        if project is None or manifest is None or (manifest.snapshot_id, manifest.sha256) != (snapshot_id, sha):
+            await _finish(job_id, worker_id, status="stale",
+                          message="The approved project snapshot is no longer active.")
+            return True
+
+        loop = asyncio.get_running_loop()
+        cancelled = False
+
+        def heartbeat() -> None:
+            nonlocal cancelled
+            cancelled = asyncio.run_coroutine_threadsafe(_tick(job_id, worker_id), loop).result(timeout=10)
+
+        cancelled = await _tick(job_id, worker_id)  # Observe cancellation before staging.
+        if cancelled:
+            await _finish(job_id, worker_id, status="cancelled")
+            return True
+        result = await asyncio.to_thread(
+            execute_project_tests, user_id=user_id, project_id=project_id,
+            expected_snapshot_id=snapshot_id, expected_snapshot_sha256=sha,
+            runner=runner, timeout_seconds=timeout,
+            streamed=True, container_name=_container_name(job_id),
+            should_cancel=lambda: cancelled, heartbeat=heartbeat,
+        )
+        await _finish(job_id, worker_id, result)
+    except ProjectSnapshotChanged:
+        await _finish(job_id, worker_id, status="stale",
+                      message="The approved project snapshot is no longer active.")
+    except ProjectTestConfigurationError as exc:
+        await _finish(job_id, worker_id, status="error", message=str(exc))
+    except ProjectTestUnavailable:
+        await _finish(job_id, worker_id, status="error",
+                      message="Snapshot storage or the isolated test runtime is unavailable.")
+    except Exception:
+        logger.exception("Project test job %s failed", job_id)
+        await _finish(job_id, worker_id, status="error", message="Test worker failed safely.")
+    return True
+
+
+async def run_forever() -> None:
+    worker_id = uuid4().hex
+    while True:
+        try:
+            if not await process_once(worker_id):
+                await asyncio.sleep(POLL_SECONDS)
+        except Exception:
+            logger.exception("Test worker iteration failed")
+            await asyncio.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(run_forever())

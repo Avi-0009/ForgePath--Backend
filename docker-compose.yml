@@ -93,6 +93,38 @@ services:
       db:
         condition: service_healthy
 
+  test-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.test-worker
+    image: forgepath-test-worker:local
+    profiles:
+      - test-worker
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-forgepath_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-forgepath}
+      PROJECT_SNAPSHOT_DIRECTORY: /var/lib/forgepath/snapshots
+      XDG_DATA_HOME: /var/lib/forgepath
+      JWT_SECRET_KEY: worker-only-placeholder-not-used-for-authentication
+      PASSWORD_RESET_SECRET_KEY: worker-only-placeholder
+      BREVO_API_KEY: worker-only-placeholder
+      BREVO_SENDER_EMAIL: worker@example.com
+    volumes:
+      - forgepath_private_data:/var/lib/forgepath:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - ${DOCKER_SOCKET_GID:-0}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      db:
+        condition: service_healthy
+
   frontend:
     image: forgepath-frontend:local
     build:

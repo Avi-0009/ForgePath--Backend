@@ -263,51 +263,83 @@ Approval of a plan or patch never edits a file by itself. Local application requ
 
 ## Isolated test execution
 
-### Persistent queue foundation (stage 1)
+### Persistent Test Lab worker
 
-An additive `project_test_jobs` table stores explicit approvals pinned to the
-owner, project, snapshot ID/hash, runner and timeout. Apply migration
-`d40f7b1a920e` after verification; it follows `c98bf6d4021a` and does not modify
-existing execution history.
+The `project_test_jobs` table stores explicit approvals pinned to the owner,
+project, snapshot ID/hash, runner and timeout. Migration `6f17a8c2d904` adds
+worker leases, cancellation requests and bounded output to the stage 1 table.
+It preserves existing jobs and execution history. Review the migration and run
+`python -B -m alembic upgrade head` before starting a worker; do not start a
+worker against the old schema. Previously queued stage 1 preview approvals are
+retained as `stale` and require a fresh approval before execution.
 
 - `POST /api/v1/projects/{id}/tests/jobs`: queue an approval with a caller-generated
   UUID `request_id`, `expected_snapshot_id`, `runner`, `timeout_seconds`, and
   `approval: "run"`. Reuse the same request ID when retrying an uncertain response.
 - `GET /api/v1/projects/{id}/tests/jobs`: owned history, with `limit` (1–100) and `offset`.
 - `GET /api/v1/projects/{id}/tests/jobs/{job_id}`: owned status.
-- `POST /api/v1/projects/{id}/tests/jobs/{job_id}/cancel`: cancel a queued approval.
+- `POST /api/v1/projects/{id}/tests/jobs/{job_id}/cancel`: cancel a queued job or
+  request termination of a running sandbox. A running job stays `running` until
+  the worker confirms sandbox cleanup and saves its terminal state.
 
 Only one queued/running job may exist per project. A new submission for a newer
 snapshot marks an older queued approval stale. Replaying a request returns its
-saved state; it never restarts a cancelled job. No worker claims these jobs yet:
-worker leases, dispatch-time snapshot validation, persisted output and running-job
-cancellation are the next stage. The UI exposes the queue as an explicit preview;
-the existing synchronous execution path remains available.
+saved state; it never restarts a cancelled job. The worker checks the owner,
+active snapshot ID/hash and source integrity before executing. It keeps a
+30-second renewable lease, stores at most 64 KiB per output stream, and marks
+abandoned runs as errors only after verifying container removal. Retrying an
+abandoned job requires a new explicit approval.
 
 Run focused checks in the activated backend environment:
 
 ```powershell
 python -B scripts/check_workspace_security.py
 python -B -m pytest -q -p no:cacheprovider tests/test_project_test_jobs.py
+python -B -m pytest -q -p no:cacheprovider tests/test_project_test_worker.py tests/test_sandbox_execution.py
 ```
 
 With the dedicated disposable PostgreSQL fixture configured as described below:
 
 ```powershell
-python -B -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py -k project_test_jobs
+python -B -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py -k "project_test_jobs or project_test_worker"
 ```
 
 That opt-in integration fixture applies migrations only to its validated test
 database. For the application database, run `python -B -m alembic upgrade head`
 yourself only after reviewing the migration and verification results.
 
-### Current execution adapter
+### Worker deployment and execution adapter
 
-Synchronous execution requires FastAPI to run through local Python with access
-to Docker and the sandbox images below. The standard Compose backend has no
-Docker CLI or daemon access, so it cannot execute tests. The queue foundation
-does not remove that limitation. A dedicated execution worker is required;
-the application API container must not receive the host Docker socket.
+Build the sandbox images below first. For local Python development, run the API
+and this worker in separate terminals with the same database and
+`PROJECT_SNAPSHOT_DIRECTORY` configuration:
+
+```powershell
+python -B -m app.services.test_execution.worker
+```
+
+For Compose, the worker is an **opt-in profile**. It reads the same private
+snapshot volume as the API, streams only verified files to the sandbox over
+stdin, and does not mount that volume in a sandbox container. Use this profile
+only when the API also runs in Compose; a locally run API uses a different
+snapshot directory and needs the local Python worker above:
+
+```powershell
+docker compose build test-worker
+docker compose --profile test-worker up -d test-worker
+docker compose ps test-worker
+```
+
+The worker alone receives the Docker socket; the API container never does.
+The worker receives only its database connection and inert placeholders for
+unrelated application settings, not provider credentials.
+Docker socket access grants powerful control of the host. Run this profile only
+on a trusted local machine or a dedicated sandbox host. For Linux engines whose
+socket group is not 0, set `DOCKER_SOCKET_GID` to the numeric socket group before
+starting the worker. Production deployment needs a dedicated Docker engine and
+operational isolation appropriate to that host. The older synchronous endpoint
+still requires a locally run FastAPI process with Docker; the Test Lab UI now
+defaults to the persistent worker queue.
 
 ForgePath supports authorized test execution against saved,
 user-owned project snapshots using isolated Docker containers.
@@ -326,6 +358,15 @@ docker build -f sandbox/Dockerfile.npm -t forgepath-npm-sandbox:dev sandbox
 docker build -f sandbox/Dockerfile.go -t forgepath-go-sandbox:dev sandbox
 ```
 
+With those images built and Docker accessible from the activated backend
+terminal, the real streamed-worker smoke test is opt-in:
+
+```powershell
+$env:FORGEPATH_DOCKER_TESTS = "1"
+python -B -m pytest -q -p no:cacheprovider tests/test_project_test_execution.py -k "real_worker_streams or real_worker_cancels"
+Remove-Item Env:FORGEPATH_DOCKER_TESTS
+```
+
 Security features:
 
 - Explicit execution authorization.
@@ -336,8 +377,7 @@ Security features:
 - Automatic container cleanup.
 - No fallback to host execution.
 
-Currently supported in local development. Hosted execution
-requires a dedicated sandbox worker. External dependency
+External dependency
 provisioning is not yet supported.
 
 ## Tests and verification

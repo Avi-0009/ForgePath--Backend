@@ -40,6 +40,14 @@ class TestJobResponse(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    cancel_requested_at: datetime | None
+    exit_code: int | None
+    duration_ms: int | None
+    stdout: str | None
+    stderr: str | None
+    stdout_truncated: bool
+    stderr_truncated: bool
+    error_message: str | None
 
 
 async def owned_project(db, owner, project_id, *, lock=False):
@@ -134,10 +142,14 @@ async def cancel_job(project_id: UUID, job_id: UUID, user: Annotated[User, Depen
         raise HTTPException(404, "Test job not found.")
     if job.status == "cancelled":
         return job
-    if job.status != "queued":
-        raise HTTPException(409, "Only queued test jobs can currently be cancelled.")
-    job.status = "cancelled"
-    job.finished_at = datetime.now(timezone.utc)
+    if job.status == "running":
+        if job.cancel_requested_at is None:
+            job.cancel_requested_at = datetime.now(timezone.utc)
+    elif job.status == "queued":
+        job.status = "cancelled"
+        job.finished_at = datetime.now(timezone.utc)
+    else:
+        raise HTTPException(409, "This test job has already finished.")
     await db.commit()
     await db.refresh(job)
     return job

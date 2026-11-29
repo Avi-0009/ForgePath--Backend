@@ -666,6 +666,61 @@ def test_docker_environment_excludes_backend_secrets(monkeypatch):
     assert "DOCKER_HOST" not in environment
 
 
+def test_worker_streams_only_verified_sources_without_mount(tmp_path, monkeypatch):
+    """The worker must not expose its shared private volume to test containers."""
+    import io
+    import tarfile
+
+    snapshot = tmp_path / "src"
+    snapshot.mkdir()
+    (snapshot / "test_ok.py").write_text("def test_ok(): assert True\n")
+    commands = []
+    processes = []
+
+    class NonClosingBytesIO(io.BytesIO):
+        def close(self):
+            pass
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = NonClosingBytesIO()
+            self.stdout = io.BytesIO()
+            self.stderr = io.BytesIO()
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+    def popen(command, **kwargs):
+        commands.append(command)
+        assert kwargs["stdin"] == subprocess.PIPE
+        process = FakeProcess()
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", popen)
+    monkeypatch.setattr(sandbox, "_verify_container_cleanup", lambda _: None)
+    result = sandbox._run_prepared_snapshot(
+        snapshot=snapshot, runner="pytest", timeout_seconds=30,
+        streamed=True, container_name="forgepath-job-test",
+    )
+    assert result.exit_code == 0
+    assert "--mount" not in commands[0]
+    assert "--network" in commands[0] and "none" in commands[0]
+    assert "tar -xf - -C /work" in commands[0][-1]
+    with tarfile.open(fileobj=io.BytesIO(processes[0].stdin.getvalue())) as tar:
+        assert tar.getnames() == ["test_ok.py"]
+
+
+def test_worker_cancellation_before_start_never_spawns_docker(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox.subprocess, "Popen", lambda *_a, **_k: pytest.fail("Docker started"))
+    result = sandbox._run_prepared_snapshot(
+        snapshot=tmp_path, runner="pytest", timeout_seconds=30,
+        streamed=True, should_cancel=lambda: True,
+    )
+    assert result.cancelled is True
+
+
 def test_snapshot_excludes_directory_symlink(workspace, tmp_path):
     """Directory links must not allow snapshotting files outside the project."""
 

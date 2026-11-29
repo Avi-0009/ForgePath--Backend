@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Callable, Literal
 from uuid import UUID, uuid4
 
 from app.services.project_snapshots import (
@@ -45,7 +45,7 @@ class ProjectTestResult:
     project_id: UUID
     snapshot_id: UUID
     runner: TestRunner
-    status: Literal["passed", "failed", "timed_out", "error"]
+    status: Literal["passed", "failed", "timed_out", "error", "cancelled"]
     command: list[str]
     exit_code: int | None
     duration_ms: int
@@ -104,6 +104,11 @@ def execute_project_tests(
     expected_snapshot_id: UUID,
     runner: TestRunner,
     timeout_seconds: int,
+    expected_snapshot_sha256: str | None = None,
+    streamed: bool = False,
+    container_name: str | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    heartbeat: Callable[[], None] | None = None,
 ) -> ProjectTestResult:
     """Execute a snapshot after the caller has verified project ownership."""
     if not 1 <= timeout_seconds <= 600:
@@ -117,7 +122,9 @@ def execute_project_tests(
         start = time.monotonic()
         try:
             manifest = read_snapshot_manifest(user_id, project_id)
-            if manifest is None or manifest.snapshot_id != expected_snapshot_id:
+            if manifest is None or manifest.snapshot_id != expected_snapshot_id or (
+                expected_snapshot_sha256 is not None and manifest.sha256 != expected_snapshot_sha256
+            ):
                 raise ProjectSnapshotChanged("Project snapshot changed. Refresh and approve again.")
             sources = read_snapshot_sources(user_id, project_id, expected_snapshot_id)
             files = dict(sources)
@@ -129,10 +136,16 @@ def execute_project_tests(
                 snapshot = Path(tmp) / "src"
                 snapshot.mkdir()
                 _stage_sources(files, snapshot)
+                if streamed:
+                    active = read_snapshot_manifest(user_id, project_id)
+                    if active is None or active.snapshot_id != expected_snapshot_id or (
+                        expected_snapshot_sha256 is not None and active.sha256 != expected_snapshot_sha256
+                    ):
+                        raise ProjectSnapshotChanged("Project snapshot changed. Refresh and approve again.")
+                options = {"streamed": streamed, "container_name": container_name,
+                           "should_cancel": should_cancel, "heartbeat": heartbeat} if streamed else {}
                 outcome = sandbox._run_prepared_snapshot(
-                    snapshot=snapshot,
-                    runner=runner,
-                    timeout_seconds=timeout_seconds,
+                    snapshot=snapshot, runner=runner, timeout_seconds=timeout_seconds, **options,
                 )
         except (SnapshotConfigurationError, SnapshotValidationError, OSError, ValueError, KeyError) as exc:
             raise ProjectTestUnavailable("Project snapshot is unavailable or invalid.") from exc
@@ -140,7 +153,7 @@ def execute_project_tests(
             # Do not disclose host paths or Docker internals to callers.
             raise ProjectTestUnavailable("Isolated test runtime is unavailable.") from exc
 
-        status = "timed_out" if outcome.timed_out else (
+        status = "cancelled" if outcome.cancelled else "timed_out" if outcome.timed_out else (
             "passed" if outcome.exit_code == 0 else "failed"
         )
         commands = {

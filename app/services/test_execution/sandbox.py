@@ -6,12 +6,16 @@ Do not run Docker directly from a public API host.
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
+import tarfile
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 from uuid import uuid4
 
 from app.services.workspace import (
@@ -56,6 +60,7 @@ class SandboxResult:
     stderr: str
     stdout_truncated: bool
     stderr_truncated: bool
+    cancelled: bool = False
 
 
 class _Capture:
@@ -247,6 +252,10 @@ def _run_prepared_snapshot(
     snapshot: Path,
     runner: str,
     timeout_seconds: int,
+    streamed: bool = False,
+    container_name: str | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    heartbeat: Callable[[], None] | None = None,
 ) -> SandboxResult:
     """Execute a private, server-prepared source copy, never a client path."""
     if not 1 <= timeout_seconds <= 600:
@@ -263,7 +272,27 @@ def _run_prepared_snapshot(
     memory_limit = "768m" if runner == "go" else "512m"
     workspace_limit = "384m" if runner == "go" else "128m"
 
-    name = f"forgepath-test-{uuid4().hex}"
+    name = container_name or f"forgepath-test-{uuid4().hex}"
+    if should_cancel and should_cancel():
+        return SandboxResult(None, False, "", "", False, False, cancelled=True)
+
+    archive = None
+    if streamed:
+        # Transfer the verified source copy over stdin. The private volume also
+        # contains other accounts' snapshots and must never be mounted here.
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for source in sorted(snapshot.rglob("*")):
+                if not source.is_file() or source.is_symlink():
+                    continue
+                info = tarfile.TarInfo(source.relative_to(snapshot).as_posix())
+                info.size = source.stat().st_size
+                info.mode = 0o644
+                with source.open("rb") as data:
+                    tar.addfile(info, data)
+        if archive.tell() > MAX_SNAPSHOT_BYTES + 2 * 1024 * 1024:
+            raise SandboxError("Snapshot archive exceeds the sandbox limit.")
+        archive.seek(0)
 
     command = [
         "docker",
@@ -273,6 +302,7 @@ def _run_prepared_snapshot(
         "never",
         "--name",
         name,
+        *(["--interactive"] if streamed else []),
         "--network",
         "none",
         "--read-only",
@@ -299,11 +329,7 @@ def _run_prepared_snapshot(
         f"/work:rw,exec,nosuid,nodev,size={workspace_limit},mode=1777"
         if runner == "go"
         else f"/work:rw,nosuid,size={workspace_limit},mode=1777",
-        "--mount",
-        (
-            f"type=bind,source={snapshot.resolve()},"
-            "target=/source,readonly"
-        ),
+        *([] if streamed else ["--mount", f"type=bind,source={snapshot.resolve()},target=/source,readonly"]),
         "--workdir",
         "/work",
         "--env",
@@ -316,7 +342,7 @@ def _run_prepared_snapshot(
         "/bin/sh",
         "-c",
         (
-            "cp -R /source/. /work/ && "
+            ("tar -xf - -C /work && " if streamed else "cp -R /source/. /work/ && ")
             + test_command
         ),
     ]
@@ -324,7 +350,7 @@ def _run_prepared_snapshot(
     try:
         proc = subprocess.Popen(
             command,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if streamed else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
@@ -355,15 +381,44 @@ def _run_prepared_snapshot(
     for thread in threads:
         thread.start()
 
+    writer = None
+    if archive is not None:
+        def send_archive():
+            try:
+                while chunk := archive.read(8192):
+                    proc.stdin.write(chunk)
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        writer = threading.Thread(target=send_archive, daemon=True)
+        writer.start()
+
     timed_out = False
+    cancelled = False
 
     try:
-        proc.wait(timeout=timeout_seconds)
-
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        proc.wait(timeout=5)
+        deadline = time.monotonic() + timeout_seconds
+        while proc.poll() is None:
+            if heartbeat:
+                heartbeat()
+            if should_cancel and should_cancel():
+                cancelled = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            try:
+                proc.wait(timeout=min(1, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        if timed_out or cancelled:
+            _verify_container_cleanup(name)
+            proc.kill()
+            proc.wait(timeout=5)
 
     finally:
         cleanup_error = None
@@ -376,6 +431,9 @@ def _run_prepared_snapshot(
 
         for thread in threads:
             thread.join(timeout=4)
+
+        if writer is not None:
+            writer.join(timeout=4)
 
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -390,10 +448,11 @@ def _run_prepared_snapshot(
         )
 
     return SandboxResult(
-        exit_code=None if timed_out else proc.returncode,
+        exit_code=None if timed_out or cancelled else proc.returncode,
         timed_out=timed_out,
         stdout=out.text(),
         stderr=err.text(),
         stdout_truncated=out.truncated,
         stderr_truncated=err.truncated,
+        cancelled=cancelled,
     )
