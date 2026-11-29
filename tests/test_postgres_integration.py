@@ -130,6 +130,43 @@ async def _insert_session(
 # PostgreSQL connectivity
 
 @pytest.mark.anyio
+async def test_project_test_jobs_concurrency(migrated_database, monkeypatch):
+    """Real row locks serialize identical approvals and different requests."""
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.api.v1.routes import project_test_jobs as routes
+    from app.models.project import Project
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    values = _user_values(prefix="job")
+    owner = SimpleNamespace(id=values["id"])
+    project_id, snapshot_id = uuid4(), uuid4()
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(snapshot_id=snapshot_id, sha256="a" * 64))
+    request = routes.SubmitTestJob(request_id=uuid4(), expected_snapshot_id=snapshot_id, runner="pytest", approval="run")
+    async def submit(candidate):
+        async with sessions() as db:
+            return await routes.submit_job(project_id, candidate, owner, db)
+    try:
+        async with engine.begin() as connection:
+            await _insert_user(connection, values)
+        async with sessions() as db:
+            db.add(Project(id=project_id, user_id=owner.id, name="Queue test", status="ready"))
+            await db.commit()
+        first, duplicate = await asyncio.gather(submit(request), submit(request))
+        assert first.id == duplicate.id
+        results = await asyncio.gather(*[submit(request.model_copy(update={"request_id": uuid4()})) for _ in range(2)], return_exceptions=True)
+        assert all(isinstance(result, HTTPException) and result.status_code == 409 for result in results)
+        async with sessions() as db:
+            rows = await routes.list_jobs(project_id, owner, db, limit=25, offset=0)
+            assert [job.id for job in rows] == [first.id]
+            await routes.cancel_job(project_id, first.id, owner, db)
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM users WHERE id = :id"), {"id": owner.id})
+        await engine.dispose()
+
+@pytest.mark.anyio
 async def test_postgres_connection(migrated_database):
     """Verify PostgreSQL accepts real queries."""
 

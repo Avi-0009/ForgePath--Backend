@@ -23,6 +23,7 @@ from app.api.v1.routes.project_context_investigation import router as project_co
 from app.api.v1.routes.project_conversations import router as project_conversations_router
 from app.api.v1.routes.project_workflows import router as project_workflows_router
 from app.api.v1.routes.project_execution import router as project_execution_router
+from app.api.v1.routes.project_test_jobs import router as project_test_jobs_router
 
 
 router = APIRouter(prefix="/api/v1")
@@ -47,3 +48,4 @@ router.include_router(project_context_investigation_router)
 router.include_router(project_conversations_router)
 router.include_router(project_workflows_router)
 router.include_router(project_execution_router)
+router.include_router(project_test_jobs_router)

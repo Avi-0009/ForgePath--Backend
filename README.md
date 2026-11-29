@@ -263,6 +263,52 @@ Approval of a plan or patch never edits a file by itself. Local application requ
 
 ## Isolated test execution
 
+### Persistent queue foundation (stage 1)
+
+An additive `project_test_jobs` table stores explicit approvals pinned to the
+owner, project, snapshot ID/hash, runner and timeout. Apply migration
+`d40f7b1a920e` after verification; it follows `c98bf6d4021a` and does not modify
+existing execution history.
+
+- `POST /api/v1/projects/{id}/tests/jobs`: queue an approval with a caller-generated
+  UUID `request_id`, `expected_snapshot_id`, `runner`, `timeout_seconds`, and
+  `approval: "run"`. Reuse the same request ID when retrying an uncertain response.
+- `GET /api/v1/projects/{id}/tests/jobs`: owned history, with `limit` (1–100) and `offset`.
+- `GET /api/v1/projects/{id}/tests/jobs/{job_id}`: owned status.
+- `POST /api/v1/projects/{id}/tests/jobs/{job_id}/cancel`: cancel a queued approval.
+
+Only one queued/running job may exist per project. A new submission for a newer
+snapshot marks an older queued approval stale. Replaying a request returns its
+saved state; it never restarts a cancelled job. No worker claims these jobs yet:
+worker leases, dispatch-time snapshot validation, persisted output and running-job
+cancellation are the next stage. The UI exposes the queue as an explicit preview;
+the existing synchronous execution path remains available.
+
+Run focused checks in the activated backend environment:
+
+```powershell
+python -B scripts/check_workspace_security.py
+python -B -m pytest -q -p no:cacheprovider tests/test_project_test_jobs.py
+```
+
+With the dedicated disposable PostgreSQL fixture configured as described below:
+
+```powershell
+python -B -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py -k project_test_jobs
+```
+
+That opt-in integration fixture applies migrations only to its validated test
+database. For the application database, run `python -B -m alembic upgrade head`
+yourself only after reviewing the migration and verification results.
+
+### Current execution adapter
+
+Synchronous execution requires FastAPI to run through local Python with access
+to Docker and the sandbox images below. The standard Compose backend has no
+Docker CLI or daemon access, so it cannot execute tests. The queue foundation
+does not remove that limitation. A dedicated execution worker is required;
+the application API container must not receive the host Docker socket.
+
 ForgePath supports authorized test execution against saved,
 user-owned project snapshots using isolated Docker containers.
 
