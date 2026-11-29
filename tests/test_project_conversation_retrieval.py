@@ -27,3 +27,32 @@ def test_source_file_limit_still_applies_to_long_conversation():
     )
     assert len(result["files"]) <= 10
     assert result["context_chars"] <= 26_000
+
+
+def test_general_question_selects_entry_configuration_and_relationships():
+    sources = [
+        ("README.md", "An example API for private projects."),
+        ("pyproject.toml", "[project]\nname='example'\ndependencies=['fastapi']"),
+        ("app/main.py", "from app.routes import router\napp = router"),
+        ("app/routes.py", "from app.services.projects import list_projects\nrouter = list_projects"),
+        ("app/services/projects.py", "def list_projects():\n    return []"),
+    ]
+    result = build_investigation_context(
+        sources, "Explain what this codebase does and how its parts connect", 5,
+    )
+    paths = [item["path"] for item in result["files"]]
+    assert "app/main.py" in paths
+    assert "pyproject.toml" in paths
+    assert result["fallback_used"] is True
+    assert result["context_status"] == "ready"
+    assert "structure" in result["selection_method"]
+    assert result["graph_edges"] >= 2
+
+
+def test_empty_sources_return_explicit_empty_context_without_invented_files():
+    result = build_investigation_context(
+        [("src/empty.py", "  \n")], "Explain this codebase", 5,
+    )
+    assert result["files"] == []
+    assert result["context_status"] == "empty"
+    assert result["context_chars"] == 0

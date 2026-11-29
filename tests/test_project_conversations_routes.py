@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import project_conversations as routes
+from app.core.ai_provider import AIProviderError
 
 
 @pytest.fixture(autouse=True)
@@ -78,6 +79,46 @@ def test_preview_free_and_reuses_previous_question_context(monkeypatch, ready):
     assert preview["snapshot_id"] == str(manifest.snapshot_id)
     assert preview["selected_files"]
     assert all("excerpt" not in file for file in preview["selected_files"])
+
+
+def test_general_codebase_preview_uses_structural_fallback(monkeypatch, ready):
+    owner, project, manifest, _ = ready
+    created = asyncio.run(routes.conversations_create(
+        project, routes.NewConversation(expected_snapshot_id=manifest.snapshot_id), owner, object()))
+    preview = asyncio.run(routes.conversations_preview(
+        project, __import__("uuid").UUID(created["id"]),
+        routes.ConversationPreviewRequest(
+            question="Explain what this codebase does", max_files=2, expected_revision=0,
+        ), owner, object()))
+    assert preview["selected_files"]
+    assert preview["fallback_used"] is True
+    assert preview["context_status"] == "ready"
+
+
+def test_unrelated_question_and_empty_snapshot_skip_provider(monkeypatch, ready):
+    owner, project, manifest, sources = ready
+    created = asyncio.run(routes.conversations_create(
+        project, routes.NewConversation(expected_snapshot_id=manifest.snapshot_id), owner, object()))
+    thread_id = __import__("uuid").UUID(created["id"])
+
+    async def forbidden(**_kwargs):
+        raise AssertionError("Invalid context must not call the provider")
+
+    monkeypatch.setattr(routes, "generate_completion", forbidden)
+    with pytest.raises(HTTPException) as unrelated:
+        asyncio.run(routes.conversations_preview(
+            project, thread_id, routes.ConversationPreviewRequest(
+                question="Write a poem about the weather", expected_revision=0,
+            ), owner, object()))
+    assert unrelated.value.status_code == 422
+
+    sources[:] = [("src/empty.py", "  \n")]
+    with pytest.raises(HTTPException) as empty:
+        asyncio.run(routes.conversations_preview(
+            project, thread_id, routes.ConversationPreviewRequest(
+                question="Explain this codebase", expected_revision=0,
+            ), owner, object()))
+    assert empty.value.status_code == 422
 
 
 def test_one_confirmed_model_call_is_saved_and_history_returned(monkeypatch, ready):
@@ -159,6 +200,68 @@ def test_invalid_ai_result_does_not_save_turn_and_reservation_clears(monkeypatch
     # A failed provider response must release the reservation.
     reservation, _ = routes.reserve_turn(owner.id, project, thread_id, manifest.snapshot_id, manifest.sha256, 0)
     routes.cancel_turn(owner.id, project, thread_id, reservation)
+
+
+def test_provider_failure_does_not_save_turn_and_allows_retry(monkeypatch, ready):
+    owner, project, manifest, _ = ready
+    created = asyncio.run(routes.conversations_create(
+        project, routes.NewConversation(expected_snapshot_id=manifest.snapshot_id), owner, object()))
+    thread_id = __import__("uuid").UUID(created["id"])
+
+    async def failed(**_kwargs):
+        raise AIProviderError("provider unavailable")
+
+    monkeypatch.setattr(routes, "generate_completion", failed)
+    payload = routes.ConversationRunRequest(
+        question="Inspect token validation", expected_snapshot_id=manifest.snapshot_id,
+        expected_revision=0, max_files=2,
+    )
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(routes.conversations_message(
+            project, thread_id, payload, _request(), owner, object(),
+        ))
+    assert error.value.status_code == 502
+    assert asyncio.run(routes.conversations_get(
+        project, thread_id, owner, object(),
+    ))["revision"] == 0
+    reservation, _ = routes.reserve_turn(
+        owner.id, project, thread_id, manifest.snapshot_id, manifest.sha256, 0,
+    )
+    routes.cancel_turn(owner.id, project, thread_id, reservation)
+
+
+def test_semantic_opt_in_combines_verified_hit_with_structural_context(monkeypatch, ready):
+    owner, project, manifest, _ = ready
+    created = asyncio.run(routes.conversations_create(
+        project, routes.NewConversation(expected_snapshot_id=manifest.snapshot_id), owner, object()))
+    thread_id = __import__("uuid").UUID(created["id"])
+    semantic_queries = []
+
+    async def semantic(_request, _user, _project, _manifest, _sources, query):
+        semantic_queries.append(query)
+        return [{"relative_path": "src/session.py", "content": "def validate_token():"}]
+
+    async def completion(**_kwargs):
+        return SimpleNamespace(text=json.dumps({
+            "summary": "The session helper validates tokens.", "findings": [],
+            "evidence_links": [{"path": "src/session.py", "quote": "def validate_token():",
+                                "explanation": "Current snapshot definition"}],
+            "gaps": [], "follow_up_questions": [],
+        }))
+
+    monkeypatch.setattr(routes, "_verified_semantic_hits", semantic)
+    monkeypatch.setattr(routes, "generate_completion", completion)
+    payload = routes.ConversationRunRequest(
+        question="Explain the codebase architecture", expected_snapshot_id=manifest.snapshot_id,
+        expected_revision=0, max_files=2, use_semantic_index=True,
+    )
+    result = asyncio.run(routes.conversations_message(
+        project, thread_id, payload, _request(), owner, object(),
+    ))
+    assert semantic_queries
+    assert result["ai_calls"] == 2
+    assert result["turn"]["report"]["semantic_index_used"] is True
+    assert result["turn"]["report"]["semantic_hits_verified"] == 1
 
 
 def test_existing_revision_conflict_skips_paid_completion(monkeypatch, ready):

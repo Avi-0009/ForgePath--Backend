@@ -12,7 +12,7 @@ Built with FastAPI, SQLAlchemy, PostgreSQL, Alembic, SQLite, Chroma, and LangGra
 - Initial codebase reviews with durable job state, leases, retry handling, and AI-usage tracking.
 - File investigation, code search, reference-integrity checks, and context-aware reports.
 - Opt-in semantic indexing with snapshot-pinned vector namespaces.
-- Snapshot-pinned project conversations.
+- Snapshot-pinned project conversations with deterministic structural fallback, optional authorized semantic retrieval, and source-verified evidence.
 - Review findings promoted into explicit tasks.
 - Task planning, patch generation, proposal approval/rejection, and verified `.diff` export.
 - Explicitly confirmed browser-local patch application with full-snapshot and file-hash validation.
@@ -218,7 +218,7 @@ All application endpoints are under `/api/v1`.
 | Reviews | `/projects/{id}/reviews` | Initial review jobs and results. |
 | Tasks | `/projects/{id}/tasks` | Findings, plans, patches, decisions, exports. |
 | Investigation | `/projects/{id}/investigation*` | Snapshot file and context-aware analysis. |
-| Conversations | `/projects/{id}/investigation/conversations` | Snapshot-pinned project questions. |
+| Conversations | `/projects/{id}/investigation/conversations` | Persistent snapshot-pinned questions; preview is free and AI/embedding calls require explicit confirmation. |
 | Semantic index | `/projects/{id}/semantic-index*` | Estimate, build, status, search, removal. |
 | AI configuration | `/ai/configuration` | Encrypted per-user provider settings. |
 | AI usage | `/ai/usage` | User-scoped usage and test metrics. |

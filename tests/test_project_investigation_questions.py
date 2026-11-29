@@ -8,7 +8,10 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import project_investigations as routes
-from app.services.project_investigation_context import select_investigation_files
+from app.services.project_investigation_context import (
+    is_project_question,
+    select_investigation_files,
+)
 
 
 class FakeDB:
@@ -61,6 +64,47 @@ def test_authentication_question_prefers_real_auth_implementations():
     assert "app/api/v1/routes/auth.py" in paths
     assert "app/services/auth_session.py" in paths
     assert "alembic/versions/add_auth_tokens.py" not in paths
+
+
+def test_general_codebase_question_uses_bounded_structural_fallback():
+    sources = [
+        ("README.md", "A private task management service."),
+        ("pyproject.toml", "[project]\nname = 'example'\ndependencies = ['fastapi']"),
+        ("app/main.py", "from app.api.router import router\ndef create_app():\n    return router"),
+        ("app/api/router.py", "from app.services.tasks import create_task"),
+        ("app/services/tasks.py", "def create_task():\n    return True"),
+    ]
+    result = select_investigation_files(
+        sources, "Explain what this codebase does", 5,
+    )
+    paths = [item["path"] for item in result]
+    assert "app/main.py" in paths
+    assert "pyproject.toml" in paths
+    assert any(item["fallback"] for item in result)
+    assert len(result) <= 5
+
+
+def test_zero_lexical_match_still_returns_deterministic_nonempty_context():
+    sources = [
+        ("source/alpha.py", "def alpha():\n    return 1"),
+        ("source/beta.py", "def beta():\n    return 2"),
+    ]
+    first = select_investigation_files(sources, "Explain the repository architecture", 2)
+    second = select_investigation_files(sources, "Explain the repository architecture", 2)
+    assert first == second
+    assert [item["path"] for item in first] == [item["path"] for item in second]
+    assert all(item["excerpt"] in dict(sources)[item["path"]] for item in first)
+
+
+def test_question_scope_accepts_project_questions_and_rejects_general_chat():
+    sources = [("src/billing.py", "def calculate_invoice():\n    return 1")]
+    assert is_project_question("Explain what this codebase does", sources)
+    assert is_project_question("Give me an overview", sources)
+    assert is_project_question("How does this work?", sources)
+    assert is_project_question("How is an invoice calculated?", sources)
+    assert is_project_question("What calls that function?", sources, has_history=True)
+    assert is_project_question("Can you explain that in more detail?", sources, has_history=True)
+    assert not is_project_question("Write me a poem about the weather", sources)
 
 
 def test_preview_requires_ownership_and_never_calls_ai(monkeypatch):

@@ -25,6 +25,16 @@ _STOP = {
     "which", "why", "with", "your",
 }
 _EXPANSIONS = {
+    "architecture": "entrypoint bootstrap router service repository dependency configuration",
+    "codebase": "entrypoint bootstrap router service dependency configuration readme",
+    "overview": "entrypoint bootstrap router service dependency configuration readme",
+    "structure": "entrypoint router service repository dependency configuration",
+    "dependencies": "dependency package requirements pyproject imports modules",
+    "configuration": "config settings environment package pyproject",
+    "debugging": "error exception failure retry log test",
+    "performance": "cache database query loop batch async worker latency",
+    "security": "auth permission validation secret credential csrf cors session",
+    "suggestions": "architecture quality maintainability test performance security",
     "authentication": "auth authenticate login jwt current_user",
     "authorization": "authorize permission dependency current_user",
     "access": "auth bearer jwt",
@@ -37,6 +47,35 @@ _EXPANSIONS = {
     "endpoints": "endpoint route router dependency",
     "protecting": "protected permission security current_user",
     "tests": "test pytest",
+}
+_SOFTWARE_INTENT = {
+    "architecture", "bug", "code", "codebase", "config", "configuration",
+    "dependency", "dependencies", "debug", "debugging", "endpoint", "error",
+    "failure", "function", "implementation", "improve", "integration", "module",
+    "overview", "performance", "project", "repository", "route", "security", "service",
+    "source", "structure", "test", "tests", "workflow",
+}
+_FOLLOW_UP_INTENT = {
+    "above", "behavior", "caller", "calls", "failure", "file", "function",
+    "detail", "details", "elaborate", "expand", "explain", "implementation",
+    "it", "method", "more", "previous", "same", "that", "this", "those",
+    "test", "tests",
+}
+_UNRELATED_INTENT = {
+    "biography", "capital", "essay", "joke", "lyrics", "news", "poem",
+    "recipe", "translate", "translation", "weather",
+}
+_BROAD_INTENT = {
+    "architecture", "codebase", "overview", "project", "repository", "structure",
+}
+_ENTRYPOINT_NAMES = {
+    "app.py", "application.py", "cli.py", "index.js", "index.jsx", "index.ts",
+    "index.tsx", "main.go", "main.js", "main.py", "main.rs", "main.ts",
+    "manage.py", "server.js", "server.py", "server.ts",
+}
+_MANIFEST_NAMES = {
+    "cargo.toml", "composer.json", "go.mod", "package.json", "pyproject.toml",
+    "requirements.txt",
 }
 _DECLARATION = re.compile(
     r"^\s*(?:async\s+)?(?:def|class|function|interface|func|fn)\s+([\w]+)", re.M
@@ -73,6 +112,75 @@ def _query_terms(question: str) -> set[str]:
         if term.endswith("s") and len(term) > 4:
             terms.add(term[:-1])
     return terms
+
+
+def _source_term_match(
+    sources: list[tuple[str, str]], terms: set[str],
+) -> bool:
+    if not terms:
+        return False
+    for path, content in sources:
+        if not content.strip():
+            continue
+        path_and_symbols = set(_tokens(path))
+        path_and_symbols.update(_tokens(" ".join(_DECLARATION.findall(content))))
+        if terms & path_and_symbols:
+            return True
+        # Checking names and text keeps domain questions useful without giving
+        # an unrelated general-purpose prompt an automatic structural fallback.
+        if any(term in content.casefold() for term in terms):
+            return True
+    return False
+
+
+def has_nonempty_source_context(sources: list[tuple[str, str]]) -> bool:
+    """Return whether a snapshot contains source text usable for retrieval."""
+    return any(content.strip() for _, content in sources)
+
+
+def is_project_question(
+    question: str,
+    sources: list[tuple[str, str]],
+    *,
+    has_history: bool = False,
+) -> bool:
+    """Conservatively keep this endpoint focused on the selected codebase."""
+    words = set(_tokens(question))
+    terms = _query_terms(question) or words
+    source_match = _source_term_match(sources, terms)
+    software_intent = bool(words & _SOFTWARE_INTENT)
+    contextual_broad_question = bool(words & {"it", "this"}) and bool(
+        words & {"does", "explain", "how", "what", "work"}
+    )
+    if words & _UNRELATED_INTENT and not software_intent and not source_match:
+        return False
+    if software_intent or source_match or contextual_broad_question:
+        return True
+    return has_history and bool(words & _FOLLOW_UP_INTENT)
+
+
+def _structural_role(path: str) -> tuple[float, str]:
+    item = PurePosixPath(path.casefold())
+    name = item.name
+    parts = set(item.parts)
+    if name in _ENTRYPOINT_NAMES:
+        return 92.0, "project entry point"
+    if name in _MANIFEST_NAMES:
+        return 84.0, "dependency manifest"
+    if name.startswith("readme") and item.suffix == ".md":
+        return 80.0, "project documentation"
+    if name in {"settings.py", "config.py", "vite.config.ts", "tsconfig.json"}:
+        return 76.0, "project configuration"
+    if parts & {"routes", "routers", "controllers"} or item.stem in {"router", "routes"}:
+        return 70.0, "application routing"
+    if parts & {"services", "service", "core"}:
+        return 62.0, "core implementation"
+    if parts & {"repositories", "repository", "models"}:
+        return 56.0, "data and domain layer"
+    if parts & {"tests", "test"} or name.startswith("test_"):
+        return 42.0, "representative test"
+    # A shallow source file is a stable last resort for unusual project layouts.
+    return max(20.0, 34.0 - len(item.parts)), "deterministic structural fallback"
 
 
 def _excerpt(content: str, terms: set[str], limit: int) -> tuple[str, int]:
@@ -120,13 +228,13 @@ def select_investigation_files(
             score *= 1 if "test" in terms else 0.65
         if lower_path.startswith(("alembic/", "migrations/")):
             score *= 1 if "migration" in terms else 0.2
-        ranked.append([score, path, content])
+        ranked.append([score, path, content, "lexical relevance", False])
 
     # A strongly matching endpoint may import its real security implementation.
     modules = {str(PurePosixPath(path).with_suffix("")).replace("/", "."): path
                for path, _ in sources}
     neighbors: dict[str, float] = {}
-    for score, path, content in sorted(ranked, key=lambda item: -item[0])[:5]:
+    for score, path, content, *_ in sorted(ranked, key=lambda item: -item[0])[:5]:
         if score <= 0:
             continue
         for match in _PY_IMPORT.finditer(content):
@@ -138,7 +246,21 @@ def select_investigation_files(
 
     # MMR-style diversity: avoid crowding out dependencies with several
     # auth_session.py variants from models, repositories, schemas, and services.
-    remaining_candidates = [item for item in ranked if item[0] > 0]
+    lexical_candidates = [item for item in ranked if item[0] > 0]
+    broad_question = bool(set(_tokens(question)) & _BROAD_INTENT)
+    if not lexical_candidates or broad_question:
+        for item in ranked:
+            if not item[2].strip():
+                continue
+            structural_score, reason = _structural_role(item[1])
+            # For broad questions, structural anchors should complement any
+            # lexical hit. For a zero-match query, they guarantee bounded context.
+            if structural_score > item[0]:
+                item[0] = structural_score
+                item[3] = reason
+                item[4] = True
+
+    remaining_candidates = [item for item in ranked if item[0] > 0 and item[2].strip()]
     selected = []
     stems: set[str] = set()
     parent_counts: Counter[str] = Counter()
@@ -158,7 +280,7 @@ def select_investigation_files(
 
     remaining = MAX_SOURCE_CHARS
     result = []
-    for score, path, content in selected:
+    for score, path, content, reason, fallback in selected:
         if remaining <= 0:
             break
         excerpt, start_line = _excerpt(content, terms, min(MAX_FILE_EXCERPT, remaining))
@@ -168,5 +290,6 @@ def select_investigation_files(
         result.append({
             "path": path, "score": round(score, 3),
             "excerpt": excerpt, "start_line": start_line,
+            "reason": reason, "fallback": fallback,
         })
     return result

@@ -57,7 +57,7 @@ def build_investigation_context(
     if not 1 <= max_files <= MAX_INVESTIGATION_FILES:
         raise ValueError("File count must be between 1 and 10")
     if not question.strip() or len(question) > 2000:
-        raise ValueError("Question must contain 1–2000 characters")
+        raise ValueError("Question must contain 1-2000 characters")
 
     source_list = list(sources)
     source_map = dict(source_list)
@@ -76,8 +76,12 @@ def build_investigation_context(
             scores[path] = score
             reasons[path] = reason
 
+    fallback_used = False
     for rank, item in enumerate(lexical):
-        add(str(item["path"]), max(15, 120 - 9 * rank), "lexical relevance")
+        fallback = bool(item.get("fallback"))
+        fallback_used = fallback_used or fallback
+        reason = str(item.get("reason") or "lexical relevance")
+        add(str(item["path"]), max(15, 120 - 9 * rank), reason)
 
     hints: dict[str, str] = {}
     verified_semantic = 0
@@ -96,6 +100,21 @@ def build_investigation_context(
     for rank, path in enumerate(list(continuity_paths)[:6]):
         if isinstance(path, str):
             add(path, max(35, 88 - 6 * rank), "source previously selected in this conversation")
+
+    # Broad and zero-match questions benefit from central source modules even
+    # when their vocabulary does not occur in the question. This is local and
+    # deterministic; no embedding or completion request is made.
+    if fallback_used:
+        central = sorted(
+            (
+                (len(graph.get(path, ())) + len(callers.get(path, ())), path)
+                for path, content in source_list if content.strip()
+            ),
+            key=lambda item: (-item[0], item[1]),
+        )
+        for rank, (degree, path) in enumerate(central[:3]):
+            if degree > 0:
+                add(path, max(45, 82 - rank * 6), "import graph anchor")
 
     # Expand only one verified import hop. Dependencies are usually the missing
     # implementation; reverse edges can reveal callers and integration tests.
@@ -146,6 +165,9 @@ def build_investigation_context(
             "excerpt_chars": len(excerpt),
         })
 
+    method_parts = ["lexical", "structure" if fallback_used else "", "imports", "callers"]
+    if verified_semantic:
+        method_parts.append("semantic")
     return {
         "files": files,
         "total_files": len(source_list),
@@ -154,7 +176,9 @@ def build_investigation_context(
         "candidate_files": len(scores),
         "context_chars": MAX_CONTEXT_CHARS - budget,
         "estimated_tokens": (MAX_CONTEXT_CHARS - budget + 3) // 4,
-        "selection_method": "lexical+imports+callers" + ("+semantic" if verified_semantic else ""),
+        "selection_method": "+".join(part for part in method_parts if part),
+        "fallback_used": fallback_used,
+        "context_status": "ready" if files else "empty",
     }
 
 
@@ -170,4 +194,6 @@ def public_context_preview(context: dict) -> dict:
         "context_chars": context["context_chars"],
         "estimated_tokens": context["estimated_tokens"],
         "selection_method": context["selection_method"],
+        "fallback_used": context["fallback_used"],
+        "context_status": context["context_status"],
     }
