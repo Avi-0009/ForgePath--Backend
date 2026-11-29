@@ -22,6 +22,8 @@ from app.services.project_reference_integrity import resolved_source_graph
 MAX_CONTEXT_CHARS = 26_000
 MAX_EXCERPT_CHARS = 3_200
 MAX_SEMANTIC_HITS = 8
+CONVERSATION_CONTEXT_CHARS = 96_000
+CONVERSATION_EXCERPT_CHARS = 12_000
 
 
 def _choose_excerpt(content: str, terms: set[str], limit: int, hint: str = "") -> tuple[str, int, int]:
@@ -29,6 +31,8 @@ def _choose_excerpt(content: str, terms: set[str], limit: int, hint: str = "") -
     lines = content.splitlines(keepends=True)
     if not lines or limit <= 0:
         return "", 1, 1
+    if len(content) <= limit:
+        return content, 1, max(1, len(lines))
     if hint and hint in content:
         center = content[:content.index(hint)].count("\n")
     else:
@@ -47,6 +51,7 @@ def build_investigation_context(
     *,
     semantic_hits: Iterable[dict] = (),
     continuity_paths: Iterable[str] = (),
+    conversation_depth: bool = False,
 ) -> dict:
     """Combine lexical relevance, verified import edges, and optional vectors.
 
@@ -67,7 +72,12 @@ def build_investigation_context(
         for imported in imported_paths:
             callers[imported].add(source_path)
 
-    lexical = select_investigation_files(source_list, question, min(10, MAX_INVESTIGATION_FILES))
+    lexical = select_investigation_files(
+        source_list,
+        question,
+        min(10, MAX_INVESTIGATION_FILES),
+        rank_only=conversation_depth,
+    )
     scores: dict[str, float] = {}
     reasons: dict[str, str] = {}
 
@@ -125,6 +135,17 @@ def build_investigation_context(
         for caller in sorted(callers.get(anchor, ())):
             add(caller, max(20, 95 - rank * 8), f"imports {anchor}")
 
+    context_limit = CONVERSATION_CONTEXT_CHARS if conversation_depth else MAX_CONTEXT_CHARS
+    excerpt_limit = CONVERSATION_EXCERPT_CHARS if conversation_depth else MAX_EXCERPT_CHARS
+    # A small snapshot can be supplied in full, with the exact same preview and
+    # authorization boundary. Never add files outside the verified snapshot.
+    nonempty = [(path, content) for path, content in source_list if content.strip()]
+    if (conversation_depth and len(nonempty) <= max_files
+            and sum(len(content) for _, content in nonempty) <= context_limit
+            and all(len(content) <= excerpt_limit for _, content in nonempty)):
+        for path, _ in nonempty:
+            add(path, 10, "complete small snapshot context")
+
     remaining = set(scores)
     selected: list[str] = []
     stems: set[str] = set()
@@ -144,13 +165,21 @@ def build_investigation_context(
         parents[str(item.parent)] += 1
 
     terms = _query_terms(question)
-    budget = MAX_CONTEXT_CHARS
+    budget = context_limit
     files = []
-    for path in selected:
+    full_selection_fits = all(len(source_map[path]) <= excerpt_limit for path in selected) and (
+        sum(len(source_map[path]) for path in selected) <= context_limit
+    )
+    for index, path in enumerate(selected):
         if budget <= 0:
             break
+        limit = min(excerpt_limit, budget)
+        if conversation_depth and not full_selection_fits:
+            # Reserve a fair share for each selected file, instead of spending
+            # the entire budget on the first few large files.
+            limit = min(limit, max(1, budget // (len(selected) - index)))
         excerpt, start, end = _choose_excerpt(
-            source_map[path], terms, min(MAX_EXCERPT_CHARS, budget), hints.get(path, ""),
+            source_map[path], terms, limit, hints.get(path, ""),
         )
         if not excerpt:
             continue
@@ -174,8 +203,8 @@ def build_investigation_context(
         "graph_edges": sum(map(len, graph.values())),
         "semantic_hits_verified": verified_semantic,
         "candidate_files": len(scores),
-        "context_chars": MAX_CONTEXT_CHARS - budget,
-        "estimated_tokens": (MAX_CONTEXT_CHARS - budget + 3) // 4,
+        "context_chars": context_limit - budget,
+        "estimated_tokens": (context_limit - budget + 3) // 4,
         "selection_method": "+".join(part for part in method_parts if part),
         "fallback_used": fallback_used,
         "context_status": "ready" if files else "empty",

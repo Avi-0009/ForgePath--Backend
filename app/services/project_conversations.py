@@ -11,6 +11,7 @@ UUID values and every operation scopes by authenticated owner AND project.
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager
 import os
 import sqlite3
@@ -21,7 +22,7 @@ from uuid import UUID, uuid4
 
 MAX_THREADS_PER_PROJECT = 40
 MAX_TURNS_PER_THREAD = 20
-MAX_STORED_REPORT_BYTES = 48_000
+MAX_STORED_REPORT_BYTES = 96_000
 PENDING_LEASE_SECONDS = 600
 
 
@@ -287,11 +288,21 @@ def finish_turn(owner: UUID, project: UUID, thread: UUID, reservation: str,
             raise
 
 
+def needs_conversation_history(question: str) -> bool:
+    """Only carry retrieval hints when the latest question references history."""
+    return bool(re.search(
+        r"\b(?:this|that|those|it|they|them|previous|above|earlier|same|former|latter|"
+        r"what about|more detail|more details|go deeper|elaborate|continue|explain further|example|examples)\b"
+        r"|^\s*(?:why|how)\s*\?\s*$|^\s*and\b",
+        question, re.IGNORECASE,
+    ))
+
+
 def prior_retrieval_query(question: str, turns: list[dict]) -> str:
     """Short history helps resolve follow-ups such as 'what calls that function?'"""
     recent = [item["question"].strip()[:260] for item in turns[-2:] if item.get("question")]
     result = question.strip()
-    if recent:
+    if recent and needs_conversation_history(question):
         result += "\nPrevious investigation topics: " + " | ".join(recent)
     return result[:2000]
 

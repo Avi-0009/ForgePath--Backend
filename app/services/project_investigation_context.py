@@ -53,6 +53,7 @@ _SOFTWARE_INTENT = {
     "dependency", "dependencies", "debug", "debugging", "endpoint", "error",
     "failure", "function", "implementation", "improve", "integration", "module",
     "overview", "performance", "project", "repository", "route", "security", "service",
+    "purpose", "framework", "stack", "entrypoint",
     "source", "structure", "test", "tests", "workflow",
 }
 _ANALYSIS_INTENT = {
@@ -76,7 +77,7 @@ _UNRELATED_INTENT = {
     "recipe", "translate", "translation", "weather",
 }
 _BROAD_INTENT = {
-    "architecture", "codebase", "overview", "project", "repository", "structure",
+    "architecture", "codebase", "overview", "project", "repository", "structure", "purpose", "stack",
 }
 _ENTRYPOINT_NAMES = {
     "app.py", "application.py", "cli.py", "index.js", "index.jsx", "index.ts",
@@ -168,7 +169,10 @@ def is_project_question(
         return False
     if software_intent or contextual_project_question:
         return True
-    if has_history and bool(words & _FOLLOW_UP_INTENT):
+    if has_history and (bool(words & _FOLLOW_UP_INTENT) or re.fullmatch(
+        r"(?:why|how|continue|go deeper|(?:give|show)(?: me)? (?:an? )?examples?)[.!? ]*",
+        question.strip(), re.IGNORECASE,
+    )):
         return True
 
     terms = _query_terms(question) or words
@@ -210,7 +214,11 @@ def _excerpt(content: str, terms: set[str], limit: int) -> tuple[str, int]:
 
 
 def select_investigation_files(
-    sources: list[tuple[str, str]], question: str, limit: int = 5,
+    sources: list[tuple[str, str]],
+    question: str,
+    limit: int = 5,
+    *,
+    rank_only: bool = False,
 ) -> list[dict[str, str | int | float]]:
     """Bounded relevance ranking with one-hop Python import expansion."""
     if not question.strip() or len(question) > 2000:
@@ -293,6 +301,17 @@ def select_investigation_files(
         selected.append(winner)
         stems.add(PurePosixPath(winner[1]).stem.casefold())
         parent_counts[str(PurePosixPath(winner[1]).parent)] += 1
+
+    if rank_only:
+        return [
+            {
+                "path": path,
+                "score": round(score, 3),
+                "reason": reason,
+                "fallback": fallback,
+            }
+            for score, path, content, reason, fallback in selected
+        ]
 
     remaining = MAX_SOURCE_CHARS
     result = []

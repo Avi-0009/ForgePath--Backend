@@ -29,7 +29,9 @@ def _json_object(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def validate_investigation_answer(text: str, context: dict) -> dict | None:
+def validate_investigation_answer(
+    text: str, context: dict, *, summary_limit: int = 1500,
+) -> dict | None:
     """Never accept paths or quotes that were not supplied to the model."""
     excerpts = {str(item["path"]): str(item["excerpt"]) for item in context["files"]}
     starts = {str(item["path"]): int(item["start_line"]) for item in context["files"]}
@@ -41,7 +43,9 @@ def validate_investigation_answer(text: str, context: dict) -> dict | None:
     summary = raw.get("summary", "")
     if not isinstance(summary, str):
         return None
-    summary = summary.strip()[:1500]
+    summary = summary.strip()[:summary_limit]
+    if not summary:
+        return None
     evidence = []
     used: set[tuple[str, str]] = set()
     raw_links = raw.get("evidence_links", [])

@@ -120,12 +120,25 @@ def test_delete_cascades_turns_and_is_owner_scoped():
 
 def test_stored_report_size_limit():
     owner, project, snap, sha = ids()
-    thread_id = __import__("uuid").UUID(store.create_thread(owner, project, snap, sha)["id"])
-    token, _ = store.reserve_turn(owner, project, thread_id, snap, sha, 0)
+    thread_id = __import__("uuid").UUID(
+        store.create_thread(owner, project, snap, sha)["id"]
+    )
+    token, _ = store.reserve_turn(
+        owner, project, thread_id, snap, sha, 0
+    )
+
     with pytest.raises(store.ConversationLimit):
-        store.finish_turn(owner, project, thread_id, token, 0, "Why?", {"summary": "x" * 60_000}, snap, sha)
+        store.finish_turn(
+            owner, project, thread_id, token, 0,
+            "Why?",
+            {"summary": "x" * (store.MAX_STORED_REPORT_BYTES + 1)},
+            snap, sha,
+        )
+
     store.cancel_turn(owner, project, thread_id, token)
-    assert store.get_thread(owner, project, thread_id, snap, sha)["revision"] == 0
+    assert store.get_thread(
+        owner, project, thread_id, snap, sha
+    )["revision"] == 0
 
 
 def test_absolute_database_path_required(monkeypatch):
