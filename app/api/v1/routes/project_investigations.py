@@ -50,6 +50,10 @@ class QuestionInvestigationRequest(BaseModel):
     expected_snapshot_id: UUID | None = None
 
 
+class QuestionInvestigationRunRequest(QuestionInvestigationRequest):
+    expected_snapshot_id: UUID
+
+
 async def _owned_sources(project_id: UUID, user: User, db: AsyncSession):
     ownership = await db.execute(select(Project.id).where(
         Project.id == project_id,
@@ -101,12 +105,12 @@ async def preview_project_investigation(
 @router.post("/{project_id}/investigation/question")
 async def investigate_project_question(
     project_id: UUID,
-    payload: QuestionInvestigationRequest,
+    payload: QuestionInvestigationRunRequest,
     user: Annotated[User, Depends(get_current_user_with_usage_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict:
     manifest, sources = await _owned_sources(project_id, user, db)
-    if payload.expected_snapshot_id and payload.expected_snapshot_id != manifest.snapshot_id:
+    if payload.expected_snapshot_id != manifest.snapshot_id:
         raise HTTPException(409, "The project snapshot changed. Preview the files again.")
     if not await asyncio.to_thread(has_nonempty_source_context, sources):
         raise HTTPException(422, "The current snapshot has no nonempty source context")
@@ -146,6 +150,19 @@ async def investigate_project_question(
         raise HTTPException(
             502,
             "AI returned an invalid structured report. No findings were accepted; retry is optional and may use another AI call.",
+        )
+    try:
+        current = await asyncio.to_thread(read_snapshot_manifest, user.id, project_id)
+    except (SnapshotConfigurationError, SnapshotValidationError, OSError, ValueError, KeyError) as exc:
+        raise HTTPException(503, "Project snapshot could not be rechecked") from exc
+    if (
+        current is None
+        or current.snapshot_id != manifest.snapshot_id
+        or current.sha256 != manifest.sha256
+    ):
+        raise HTTPException(
+            409,
+            "Project snapshot changed during investigation. Nothing was saved",
         )
     return {
         "project_id": str(project_id),

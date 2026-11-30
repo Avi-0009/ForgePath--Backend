@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import get_current_user
 from app.db.session import get_db
 from app.models.project import Project
+from app.models.project_review import ProjectReview
 from app.models.project_test_job import ProjectTestJob
 from app.models.user import User
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
@@ -232,6 +233,16 @@ async def _require_no_active_tests(db: AsyncSession, user_id: UUID, project_id: 
     ).limit(1))).scalar_one_or_none()
     if active is not None:
         raise HTTPException(409, "Cancel or finish active Test Lab jobs before archiving or deleting this project.")
+    active_review = (await db.execute(select(ProjectReview.id).where(
+        ProjectReview.project_id == project_id,
+        ProjectReview.user_id == user_id,
+        ProjectReview.status.in_(["queued", "running"]),
+    ).limit(1))).scalar_one_or_none()
+    if active_review is not None:
+        raise HTTPException(
+            409,
+            "Wait for the active initial review to finish before archiving or deleting this project.",
+        )
 
 
 # Update / archive project

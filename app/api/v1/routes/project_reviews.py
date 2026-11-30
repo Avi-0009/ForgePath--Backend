@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
 from typing import Annotated
-from uuid import UUID, uuid4
+from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from sqlalchemy import select, func
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user
@@ -15,9 +14,9 @@ from app.db.session import get_db
 from app.models.project import Project
 from app.models.project_review import ProjectReview
 from app.models.user import User
-from app.services.project_review_agent import run_initial_review, MAX_AI_CALLS, MAX_OUTPUT_TOKENS_PER_CALL
+from app.services.project_review_agent import MAX_AI_CALLS, MAX_OUTPUT_TOKENS_PER_CALL
 from app.services.project_snapshots import SnapshotConfigurationError, read_snapshot_manifest
-from app.services.project_review_jobs import expire_reviews, LEASE_SECONDS
+from app.services.project_review_jobs import expire_reviews
 
 
 router = APIRouter(prefix="/projects", tags=["Project Reviews"])
@@ -43,7 +42,6 @@ def _result(review: ProjectReview) -> dict:
 @router.post("/{project_id}/reviews", status_code=202)
 async def start_project_review(
     project_id: UUID,
-    background_tasks: BackgroundTasks,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict:
@@ -82,13 +80,17 @@ async def start_project_review(
     if other.scalar_one_or_none() is not None:
         raise HTTPException(409, "Another review is already running for this account")
 
-    review = ProjectReview(user_id=user.id, project_id=project_id, snapshot_id=snapshot.snapshot_id,
-                           status="queued", lease_token=uuid4(),
-                           lease_expires_at=func.now() + timedelta(seconds=LEASE_SECONDS))
+    review = ProjectReview(
+        user_id=user.id,
+        project_id=project_id,
+        snapshot_id=snapshot.snapshot_id,
+        status="queued",
+        lease_token=None,
+        lease_expires_at=None,
+    )
     db.add(review)
     await db.commit()
     await db.refresh(review)
-    background_tasks.add_task(run_initial_review, review.id, user.id, project_id, snapshot.snapshot_id, review.lease_token)
     return _result(review)
 
 

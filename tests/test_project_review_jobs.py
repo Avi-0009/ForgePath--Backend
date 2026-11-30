@@ -31,11 +31,13 @@ def test_recovery_is_owner_scoped_and_does_not_requeue_work():
         db = SimpleNamespace(execute=AsyncMock())
         owner = uuid4()
         await expire_reviews(db, owner)
-        compiled = db.execute.call_args.args[0].compile(dialect=postgresql.dialect())
-        assert owner in compiled.params.values()
-        assert "interrupted" in compiled.params.values()
-        assert "lease_expires_at <= now()" in str(compiled)
-        assert "lease_expires_at IS NULL" in str(compiled)
+        assert db.execute.await_count == 2
+        queued = db.execute.await_args_list[0].args[0].compile(dialect=postgresql.dialect())
+        running = db.execute.await_args_list[1].args[0].compile(dialect=postgresql.dialect())
+        assert owner in queued.params.values() and owner in running.params.values()
+        assert "queued" in queued.params.values()
+        assert "interrupted" in running.params.values()
+        assert "lease_expires_at <= now()" in str(running)
     asyncio.run(check())
 
 
@@ -48,14 +50,22 @@ def setup_worker(monkeypatch, writes, answer=None):
     monkeypatch.setattr(worker, "SessionLocal", Session)
     monkeypatch.setattr(worker, "write_owned_review", writes)
     monkeypatch.setattr(worker, "load_user_ai_choice", AsyncMock(return_value=None))
+    class MatchingSnapshot:
+        def __eq__(self, _other):
+            return True
+    monkeypatch.setattr(
+        worker,
+        "read_snapshot_manifest",
+        lambda *_: SimpleNamespace(snapshot_id=MatchingSnapshot()),
+    )
     monkeypatch.setattr(worker, "read_snapshot_sources", lambda *_: [("src/a.py", "value = 1")])
     completion = AsyncMock(return_value=answer or SimpleNamespace(text='{"summary":"OK","findings":[]}', finish_reason="stop"))
     monkeypatch.setattr(worker, "generate_completion", completion)
     return completion
 
 
-def run_worker():
-    asyncio.run(worker.run_initial_review(*(uuid4() for _ in range(5))))
+def run_worker(arguments=None):
+    asyncio.run(worker.run_initial_review(*(arguments or tuple(uuid4() for _ in range(5)))))
 
 
 def test_duplicate_or_expired_worker_never_reads_sources_or_calls_ai(monkeypatch):
@@ -79,6 +89,28 @@ def test_late_result_cannot_complete_interrupted_attempt(monkeypatch):
     run_worker()
     completion.assert_awaited_once()
     assert all(call.kwargs.get("status") != "completed" for call in writes.await_args_list)
+
+
+def test_snapshot_replacement_during_paid_call_discards_result(monkeypatch):
+    writes = AsyncMock(return_value=True)
+    completion = setup_worker(monkeypatch, writes)
+    arguments = tuple(uuid4() for _ in range(5))
+    snapshot_id = arguments[3]
+    manifests = iter((
+        SimpleNamespace(snapshot_id=snapshot_id),
+        SimpleNamespace(snapshot_id=snapshot_id),
+        SimpleNamespace(snapshot_id=uuid4()),
+    ))
+    monkeypatch.setattr(worker, "read_snapshot_manifest", lambda *_: next(manifests))
+
+    run_worker(arguments)
+
+    completion.assert_awaited_once()
+    assert writes.await_args_list[-1].kwargs["status"] == "interrupted"
+    assert all(
+        call.kwargs.get("status") not in {"completed", "partial"}
+        for call in writes.await_args_list
+    )
 
 
 def test_invalid_ai_output_does_not_count_as_reviewed(monkeypatch):
@@ -111,7 +143,6 @@ def test_graceful_cancellation_marks_interrupted_and_does_not_retry(monkeypatch)
 
 @pytest.mark.parametrize("previous_status,queued", [("interrupted", True), ("running", False), ("completed", False)])
 def test_explicit_start_recovers_before_reuse_and_queues_only_retry(monkeypatch, previous_status, queued):
-    from fastapi import BackgroundTasks
     from app.api.v1.routes import project_reviews as routes
 
     owner, project, snapshot, previous_id = (uuid4() for _ in range(4))
@@ -138,14 +169,31 @@ def test_explicit_start_recovers_before_reuse_and_queues_only_retry(monkeypatch,
         events.append("recover-expired")
     monkeypatch.setattr(routes, "expire_reviews", expire)
     monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(snapshot_id=snapshot))
-    tasks = BackgroundTasks()
-    result = asyncio.run(routes.start_project_review(project, tasks, SimpleNamespace(id=owner), DB()))
+    database = DB()
+    result = asyncio.run(routes.start_project_review(project, SimpleNamespace(id=owner), database))
     assert "FOR UPDATE" in events[0]
     assert events[2] == "recover-expired"
-    assert len(tasks.tasks) == int(queued)
     if queued:
         assert result["id"] != str(previous_id)
         assert result["status"] == "queued"
-        assert tasks.tasks[0].args[-1] is not None
+        assert database.added.lease_token is None
+        assert database.added.lease_expires_at is None
     else:
         assert result["id"] == str(previous_id)
+
+
+def test_active_review_blocks_project_archive_or_deletion():
+    from fastapi import HTTPException
+    from app.api.v1.routes import projects
+
+    responses = iter([None, uuid4()])
+
+    class DB:
+        async def execute(self, _statement):
+            value = next(responses)
+            return SimpleNamespace(scalar_one_or_none=lambda: value)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(projects._require_no_active_tests(DB(), uuid4(), uuid4()))
+    assert exc.value.status_code == 409
+    assert "initial review" in exc.value.detail

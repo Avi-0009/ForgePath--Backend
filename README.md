@@ -59,6 +59,9 @@ python -B -m pip install --upgrade pip
 python -B -m pip install -r requirements.txt
 ```
 
+Direct production dependencies are pinned to the versions verified by the
+backend test suite so local and container installs do not silently drift.
+
 The production requirements do not include pytest. Install it explicitly in development environments that run the test suite:
 
 ```powershell
@@ -87,7 +90,7 @@ POSTGRES_PASSWORD=<strong-random-url-safe-password>
 DATABASE_URL=postgresql+asyncpg://forgepath_user:<same-password>@localhost:5433/forgepath
 
 JWT_SECRET_KEY=<at-least-32-random-characters>
-PASSWORD_RESET_SECRET_KEY=<independent-random-secret>
+PASSWORD_RESET_SECRET_KEY=<independent-random-secret-at-least-32-characters>
 
 BREVO_API_KEY=<brevo-api-key>
 BREVO_SENDER_EMAIL=<verified-sender@example.com>
@@ -186,7 +189,7 @@ that depends on a new schema revision.
 | `BREVO_API_KEY` | Yes | Transactional email credential. |
 | `BREVO_SENDER_EMAIL` | Yes | Verified sender address. |
 | `BREVO_SENDER_NAME` | No | Sender display name. |
-| `PASSWORD_RESET_SECRET_KEY` | Yes | Independent password-reset signing secret. |
+| `PASSWORD_RESET_SECRET_KEY` | Yes | Independent password-reset signing secret; minimum 32 characters. |
 | `PROJECT_SNAPSHOT_DIRECTORY` | For uploads | Absolute private directory for immutable snapshots. |
 | `AI_CREDENTIALS_ENCRYPTION_KEY` | For personal providers | Fernet key used to encrypt user API keys. |
 | `EMBEDDING_PROVIDER` | No | Set to `openai` to enable semantic indexing. |
@@ -195,6 +198,8 @@ that depends on a new schema revision.
 | `EMBEDDING_DIMENSIONS` | No | Vector dimensions, up to `1536`. |
 | `EMBEDDING_BATCH_SIZE` | No | Embedding batch size, `1–128`. |
 | `FORGEPATH_CONVERSATION_DB` | No | Absolute SQLite path for project conversations. |
+| `FORGEPATH_INVESTIGATION_REQUIRE_BYOK` | No | Require a saved personal provider before persistent investigation calls; defaults to `false`. |
+| `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS` | No | Trusted local-development opt-in for synchronous tests; defaults to `false`. Prefer the Test Lab worker. |
 | `WORKSPACE_ALLOWED_ROOTS` | For legacy APIs | Semicolon-separated server-local roots. |
 | `WORKSPACE_ROOT_OWNERS` | For legacy APIs | JSON mapping of exact roots to owner UUIDs. |
 
@@ -262,6 +267,22 @@ Approval of a plan or patch never edits a file by itself. Local application requ
 - Do not expose PostgreSQL, pgAdmin, snapshot storage, Chroma, SQLite, or development servers to untrusted networks.
 
 ## Isolated test execution
+
+### Persistent initial-review worker
+
+Initial snapshot reviews are queued in PostgreSQL and claimed by a separate
+worker. Compose starts `review-worker` with the normal application stack. For
+local Python development, keep this command running in a separate activated
+backend terminal:
+
+```powershell
+python -B -m app.services.project_review_worker
+```
+
+The worker revalidates the active snapshot before its first provider call.
+Expired queued claims are safe to reclaim because no provider call has begun;
+expired running reviews are marked interrupted and are never retried without a
+new explicit request.
 
 ### Persistent Test Lab worker
 
@@ -396,7 +417,7 @@ Run the complete suite when the test environment is configured:
 python -B -m pytest -q
 ```
 
-Profile persistence also has an opt-in PostgreSQL integration test. It requires the dedicated disposable database identity enforced by `tests/test_postgres_integration.py`; the test refuses any other host, port, database, or user and applies migrations only to that test database. Port `5545` is reserved for this fixture so it does not overlap the existing M10 development container on port `5544`.
+Profile persistence also has an opt-in PostgreSQL integration test. It requires the dedicated disposable database identity enforced by `tests/test_postgres_integration.py`; the test refuses any other host, database, or user and applies migrations only to that test database. Ports `5545` and `5546` are reserved for this fixture so it does not overlap the existing M10 development container on port `5544`.
 
 ```powershell
 docker run --name forgepath-profile-test-db --rm -d -p 127.0.0.1:5545:5432 -e POSTGRES_DB=forgepath_m10 -e POSTGRES_USER=forgepath_test -e POSTGRES_PASSWORD=forgepath_test postgres:16-alpine

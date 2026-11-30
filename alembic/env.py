@@ -19,6 +19,7 @@ from app.models import (
     UserAIConfiguration,
     ProjectReview,
     ProjectReviewTask,
+    AuthRateLimit,
 )
 
 

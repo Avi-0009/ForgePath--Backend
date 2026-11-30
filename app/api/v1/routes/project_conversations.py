@@ -7,7 +7,6 @@ history only: new evidence must be reverified against current selected excerpts.
 from __future__ import annotations
 
 import asyncio
-import os
 from typing import Annotated
 from uuid import UUID
 
@@ -19,6 +18,7 @@ from app.api.dependencies import get_current_user, get_current_user_with_usage_c
 from app.api.v1.routes.project_context_investigation import _verified_semantic_hits
 from app.api.v1.routes.project_investigations import _owned_sources
 from app.core.ai_provider import AIProviderError, generate_completion
+from app.core.config import settings
 from app.core.ai_usage_context import ai_usage_context
 from app.core.user_ai_context import get_user_ai_choice
 from app.db.session import get_db
@@ -198,7 +198,7 @@ async def conversations_message(
     ):
         raise HTTPException(422, "Ask a question about this project's code, behavior, architecture, or tests")
 
-    if os.getenv("FORGEPATH_INVESTIGATION_REQUIRE_BYOK") == "1" and get_user_ai_choice() is None:
+    if settings.forgepath_investigation_require_byok and get_user_ai_choice() is None:
         raise HTTPException(409, "Configure your personal AI provider and API key in Settings before asking a question")
 
     try:

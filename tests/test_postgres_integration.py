@@ -44,10 +44,10 @@ def migrated_database():
     assert (
         url.drivername == "postgresql+asyncpg"
         and url.host in {"127.0.0.1", "localhost"}
-        and url.port == 5545
+        and url.port in {5545, 5546}
         and url.database == "forgepath_m10"
         and url.username == "forgepath_test"
-    ), "Refusing to migrate a non-M10 database"
+    ), "Refusing to migrate a non-M10 disposable test database"
 
     root = Path(__file__).resolve().parents[1]
 
@@ -208,6 +208,82 @@ async def test_project_test_worker_claim_is_exclusive(migrated_database, monkeyp
             await connection.execute(text("DELETE FROM users WHERE id = :id"), {"id": owner.id})
         await engine.dispose()
 
+
+@pytest.mark.anyio
+async def test_auth_rate_limit_is_shared_across_postgres_sessions(migrated_database):
+    """Concurrent API workers share one authentication throttle counter."""
+    import asyncio
+    from app.services.auth_rate_limit import RateLimitPolicy, consume_rate_limit
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    policy = RateLimitPolicy(f"pg_{uuid4().hex[:20]}", 1, 60)
+
+    async def consume():
+        async with sessions() as db:
+            return await consume_rate_limit(db, policy, "same-account")
+
+    try:
+        outcomes = await asyncio.gather(consume(), consume())
+        assert outcomes.count(None) == 1
+        assert sum(isinstance(value, int) for value in outcomes) == 1
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM auth_rate_limits WHERE scope = :scope"),
+                {"scope": policy.scope},
+            )
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_project_review_worker_claim_is_exclusive(migrated_database):
+    """Two review workers cannot claim the same queued paid operation."""
+    import asyncio
+    from app.models.project import Project
+    from app.models.project_review import ProjectReview
+    from app.services.project_review_jobs import claim_next_review
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    values = _user_values(prefix="reviewq")
+    project_id, snapshot_id = uuid4(), uuid4()
+
+    async def claim():
+        async with sessions() as db:
+            return await claim_next_review(db)
+
+    try:
+        async with engine.begin() as connection:
+            await _insert_user(connection, values)
+        async with sessions() as db:
+            db.add(Project(
+                id=project_id,
+                user_id=values["id"],
+                name="Review queue test",
+                status="ready",
+            ))
+            db.add(ProjectReview(
+                user_id=values["id"],
+                project_id=project_id,
+                snapshot_id=snapshot_id,
+                status="queued",
+                findings=[],
+            ))
+            await db.commit()
+
+        claims = await asyncio.gather(claim(), claim())
+        claimed = [item for item in claims if item is not None]
+        assert len(claimed) == 1
+        assert claimed[0][1:4] == (values["id"], project_id, snapshot_id)
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM users WHERE id = :id"),
+                {"id": values["id"]},
+            )
+        await engine.dispose()
+
 @pytest.mark.anyio
 async def test_postgres_connection(migrated_database):
     """Verify PostgreSQL accepts real queries."""
@@ -271,8 +347,32 @@ async def test_alembic_version_exists(migrated_database):
 
             revisions = result.scalars().all()
 
-            assert revisions, "Alembic revision was not recorded"
+            assert revisions == ["b7c4e9a12f30"]
 
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_postgres_auth_rate_limit_schema_is_hardened(migrated_database):
+    """The shared throttle must retain its pruning index and positive counter."""
+    engine = create_async_engine(migrated_database)
+    try:
+        async with engine.connect() as connection:
+            constraints = set((await connection.execute(text("""
+                SELECT conname
+                FROM pg_constraint
+                WHERE conrelid = 'auth_rate_limits'::regclass
+            """))).scalars())
+            indexes = set((await connection.execute(text("""
+                SELECT indexname
+                FROM pg_indexes
+                WHERE schemaname = current_schema()
+                  AND tablename = 'auth_rate_limits'
+            """))).scalars())
+
+        assert "ck_auth_rate_limits_attempts" in constraints
+        assert "ix_auth_rate_limits_window" in indexes
     finally:
         await engine.dispose()
 

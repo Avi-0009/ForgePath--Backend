@@ -64,7 +64,7 @@ def test_long_answer_is_not_truncated_to_legacy_summary_limit_and_blank_is_rejec
 @pytest.fixture
 def conversation(monkeypatch, tmp_path):
     monkeypatch.setenv("FORGEPATH_CONVERSATION_DB", str(tmp_path / "history.sqlite3"))
-    monkeypatch.delenv("FORGEPATH_INVESTIGATION_REQUIRE_BYOK", raising=False)
+    monkeypatch.setattr(routes.settings, "forgepath_investigation_require_byok", False)
     owner, project = SimpleNamespace(id=uuid4()), uuid4()
     manifest = SimpleNamespace(snapshot_id=uuid4(), sha256="test-sha", file_count=2)
     sources = [("main.py", "def main():\n    return 1\n"), ("README.md", "Example project.\n")]
@@ -125,7 +125,7 @@ def test_semantic_failure_continues_with_verified_local_sources(monkeypatch, con
 
 def test_byok_only_mode_rejects_missing_choice_before_completion(monkeypatch, conversation):
     owner, project, manifest, thread = conversation
-    monkeypatch.setenv("FORGEPATH_INVESTIGATION_REQUIRE_BYOK", "1")
+    monkeypatch.setattr(routes.settings, "forgepath_investigation_require_byok", True)
     monkeypatch.setattr(routes, "get_user_ai_choice", lambda: None)
     async def forbidden(**kwargs):
         pytest.fail("Do not use a shared provider key")

@@ -37,6 +37,12 @@ from app.services.email_verification import (
     request_email_verification_otp,
     verify_email_with_otp,
 )
+from app.services.auth_rate_limit import (
+    limit_login,
+    limit_password_reset_request,
+    limit_password_reset_verify,
+    limit_signup,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -48,6 +54,7 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
     "/signup",
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_signup)],
 )
 async def signup(
     payload: SignupRequest,
@@ -74,6 +81,7 @@ async def signup(
     "/login",
     response_model=TokenResponse,
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(limit_login)],
 )
 async def login(
     payload: LoginRequest,
@@ -226,6 +234,7 @@ async def refresh_access_token(
 @router.post(
     "/forgot-password",
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(limit_password_reset_request)],
 )
 async def forgot_password(
     payload: ForgotPasswordRequest,
@@ -249,7 +258,10 @@ async def forgot_password(
     }
 
 
-@router.post("/reset-password")
+@router.post(
+    "/reset-password",
+    dependencies=[Depends(limit_password_reset_verify)],
+)
 async def reset_password(
     payload: ResetPasswordRequest,
     db: Annotated[AsyncSession, Depends(get_db)],

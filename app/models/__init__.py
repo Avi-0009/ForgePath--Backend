@@ -10,6 +10,7 @@ from app.models.user_ai_configuration import UserAIConfiguration
 from app.models.project_review import ProjectReview
 from app.models.project_review_task import ProjectReviewTask
 from app.models.project_test_job import ProjectTestJob
+from app.models.auth_rate_limit import AuthRateLimit
 
 __all__ = [
     "User",
@@ -24,4 +25,5 @@ __all__ = [
     "ProjectReview",
     "ProjectReviewTask",
     "ProjectTestJob",
+    "AuthRateLimit",
 ]

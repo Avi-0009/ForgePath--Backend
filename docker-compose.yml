@@ -62,6 +62,41 @@ services:
       retries: 10
       start_period: 10s
 
+  review-worker:
+    image: forgepath-backend:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: forgepath-review-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-forgepath_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-forgepath}
+      PROJECT_SNAPSHOT_DIRECTORY: /var/lib/forgepath/snapshots
+      XDG_DATA_HOME: /var/lib/forgepath
+      JWT_SECRET_KEY: review-worker-placeholder-not-used-for-authentication
+      PASSWORD_RESET_SECRET_KEY: review-worker-placeholder-not-used-for-reset
+      BREVO_API_KEY: review-worker-placeholder-not-used-for-email
+      BREVO_SENDER_EMAIL: review-worker@example.com
+    command:
+      - python
+      - -B
+      - -m
+      - app.services.project_review_worker
+    volumes:
+      - forgepath_private_data:/var/lib/forgepath:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      db:
+        condition: service_healthy
+
   migrate:
     image: forgepath-backend:local
     build:
@@ -109,7 +144,7 @@ services:
       PROJECT_SNAPSHOT_DIRECTORY: /var/lib/forgepath/snapshots
       XDG_DATA_HOME: /var/lib/forgepath
       JWT_SECRET_KEY: worker-only-placeholder-not-used-for-authentication
-      PASSWORD_RESET_SECRET_KEY: worker-only-placeholder
+      PASSWORD_RESET_SECRET_KEY: worker-only-placeholder-not-used-for-password-reset
       BREVO_API_KEY: worker-only-placeholder
       BREVO_SENDER_EMAIL: worker@example.com
     volumes:

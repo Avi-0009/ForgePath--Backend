@@ -1,4 +1,5 @@
 """Focused safety checks for browser-supplied codebase snapshots."""
+import json
 import os
 from uuid import uuid4
 
@@ -95,3 +96,51 @@ def test_snapshot_checksum_uses_identical_order_for_nested_and_mixed_case_paths(
         project_id,
         saved.snapshot_id,
     ) == sorted(files)
+
+
+def test_manifest_identifier_must_match_current_pointer(tmp_path, monkeypatch):
+    root = tmp_path / "snapshots"
+    monkeypatch.setattr(settings, "project_snapshot_directory", str(root))
+    owner, project = uuid4(), uuid4()
+    saved = store_snapshot(owner, project, _snapshot(("main.py", "value = 1")))
+    manifest_path = root / str(owner) / str(project) / str(saved.snapshot_id) / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["snapshot_id"] = str(uuid4())
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(SnapshotValidationError, match="identifier mismatch"):
+        read_snapshot_manifest(owner, project)
+    with pytest.raises(SnapshotValidationError, match="identifier mismatch"):
+        read_snapshot_sources(owner, project, saved.snapshot_id)
+
+
+def test_manifest_rejects_invalid_checksum_metadata(tmp_path, monkeypatch):
+    root = tmp_path / "snapshots"
+    monkeypatch.setattr(settings, "project_snapshot_directory", str(root))
+    owner, project = uuid4(), uuid4()
+    saved = store_snapshot(owner, project, _snapshot(("main.py", "value = 1")))
+    manifest_path = root / str(owner) / str(project) / str(saved.snapshot_id) / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["sha256"] = "not-a-checksum"
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(SnapshotValidationError, match="checksum is invalid"):
+        read_snapshot_manifest(owner, project)
+    with pytest.raises(SnapshotValidationError, match="checksum is invalid"):
+        read_snapshot_sources(owner, project, saved.snapshot_id)
+
+
+def test_manifest_rejects_wrong_metadata_types_safely(tmp_path, monkeypatch):
+    root = tmp_path / "snapshots"
+    monkeypatch.setattr(settings, "project_snapshot_directory", str(root))
+    owner, project = uuid4(), uuid4()
+    saved = store_snapshot(owner, project, _snapshot(("main.py", "value = 1")))
+    manifest_path = root / str(owner) / str(project) / str(saved.snapshot_id) / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["file_count"] = "1"
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(SnapshotValidationError, match="manifest is invalid"):
+        read_snapshot_manifest(owner, project)
+    with pytest.raises(SnapshotValidationError, match="manifest is invalid"):
+        read_snapshot_sources(owner, project, saved.snapshot_id)

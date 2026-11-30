@@ -112,7 +112,7 @@ def test_route_rejects_foreign_project_before_execution(monkeypatch):
 
 def test_direct_execution_requires_local_opt_in(monkeypatch):
     from fastapi import HTTPException
-    monkeypatch.delenv("FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS", raising=False)
+    monkeypatch.setattr(routes.settings, "forgepath_allow_direct_project_tests", False)
     project_id, user_id = uuid4(), uuid4()
     class DB:
         async def execute(self, _):

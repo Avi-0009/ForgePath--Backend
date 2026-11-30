@@ -191,6 +191,59 @@ def _safe_svg_path(relative_path: str) -> PurePosixPath:
     return path
 
 
+def _validated_manifest(data: object, expected_snapshot_id: UUID) -> SnapshotManifest:
+    """Parse untrusted on-disk metadata into one bounded manifest."""
+    if not isinstance(data, dict):
+        raise SnapshotValidationError("Snapshot manifest is invalid")
+    try:
+        raw_snapshot_id = data["snapshot_id"]
+        raw_file_count = data["file_count"]
+        raw_total_bytes = data["total_bytes"]
+        raw_sha256 = data["sha256"]
+        raw_asset_paths = data.get("asset_paths", [])
+    except KeyError as exc:
+        raise SnapshotValidationError("Snapshot manifest is invalid") from exc
+
+    if (
+        not isinstance(raw_snapshot_id, str)
+        or type(raw_file_count) is not int
+        or type(raw_total_bytes) is not int
+        or not isinstance(raw_sha256, str)
+        or not isinstance(raw_asset_paths, list)
+        or any(not isinstance(path, str) for path in raw_asset_paths)
+    ):
+        raise SnapshotValidationError("Snapshot manifest is invalid")
+    try:
+        manifest_snapshot_id = UUID(raw_snapshot_id)
+    except ValueError as exc:
+        raise SnapshotValidationError("Snapshot manifest identifier is invalid") from exc
+    if manifest_snapshot_id != expected_snapshot_id:
+        raise SnapshotValidationError("Snapshot manifest identifier mismatch")
+    if not 1 <= raw_file_count <= MAX_SNAPSHOT_FILES:
+        raise SnapshotValidationError("Snapshot manifest file count is invalid")
+    if not 0 <= raw_total_bytes <= MAX_SNAPSHOT_BYTES:
+        raise SnapshotValidationError("Snapshot manifest size is invalid")
+    if re.fullmatch(r"[a-f0-9]{64}", raw_sha256) is None:
+        raise SnapshotValidationError("Snapshot manifest checksum is invalid")
+
+    asset_paths = tuple(
+        _safe_svg_path(path).as_posix()
+        for path in raw_asset_paths
+    )
+    if (
+        len(asset_paths) > 1000
+        or len({path.casefold() for path in asset_paths}) != len(asset_paths)
+    ):
+        raise SnapshotValidationError("Snapshot manifest assets are invalid")
+    return SnapshotManifest(
+        manifest_snapshot_id,
+        raw_file_count,
+        raw_total_bytes,
+        raw_sha256,
+        asset_paths,
+    )
+
+
 def _storage_root() -> Path:
     configured = settings.project_snapshot_directory
     if not configured or not Path(configured).is_absolute():
@@ -301,15 +354,25 @@ def read_snapshot_manifest(user_id: UUID, project_id: UUID) -> SnapshotManifest 
     pointer = project_directory / "CURRENT"
     if not pointer.is_file():
         return None
+    if pointer.is_symlink():
+        raise SnapshotValidationError("Snapshot pointer is invalid")
     snapshot_id = UUID(pointer.read_text(encoding="ascii").strip())
-    manifest_path = project_directory / str(snapshot_id) / "manifest.json"
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    return SnapshotManifest(
-        UUID(data["snapshot_id"]),
-        int(data["file_count"]),
-        int(data["total_bytes"]),
-        str(data["sha256"]),
-        tuple(data.get("asset_paths", ())),
+    snapshot_directory = project_directory / str(snapshot_id)
+    if (
+        snapshot_directory.is_symlink()
+        or (
+            getattr(snapshot_directory, "is_junction", None)
+            and snapshot_directory.is_junction()
+        )
+        or not snapshot_directory.is_dir()
+    ):
+        raise SnapshotValidationError("Snapshot directory is invalid")
+    manifest_path = snapshot_directory / "manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise SnapshotValidationError("Snapshot manifest is invalid")
+    return _validated_manifest(
+        json.loads(manifest_path.read_text(encoding="utf-8")),
+        snapshot_id,
     )
 
 
@@ -318,10 +381,19 @@ def read_snapshot_sources(
 ) -> list[tuple[str, str]]:
     """Read a pinned immutable snapshot; refuse links and changed contents."""
     root = _project_directory(user_id, project_id) / str(snapshot_id)
+    if (
+        root.is_symlink()
+        or (getattr(root, "is_junction", None) and root.is_junction())
+        or not root.is_dir()
+    ):
+        raise SnapshotValidationError("Snapshot directory is invalid")
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise SnapshotValidationError("Snapshot is unavailable")
-    expected = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expected = _validated_manifest(
+        json.loads(manifest_path.read_text(encoding="utf-8")),
+        snapshot_id,
+    )
     results: list[tuple[str, str]] = []
     digest = hashlib.sha256()
     total = 0
@@ -331,14 +403,21 @@ def read_snapshot_sources(
     ):
         if path == manifest_path:
             continue
-        if path.is_symlink():
+        if (
+            path.is_symlink()
+            or (getattr(path, "is_junction", None) and path.is_junction())
+        ):
             raise SnapshotValidationError("Snapshot contains an invalid entry")
         if path.is_dir():
             continue
         if not path.is_file():
             raise SnapshotValidationError("Snapshot contains an invalid entry")
         relative = path.relative_to(root)
-        if any(part.is_symlink() for part in (root, *path.parents)):
+        if any(
+            part.is_symlink()
+            or (getattr(part, "is_junction", None) and part.is_junction())
+            for part in (root, *path.parents)
+        ):
             raise SnapshotValidationError("Snapshot contains a symbolic link")
         safe = _safe_path(relative.as_posix())
         if path.stat().st_size > MAX_FILE_BYTES:
@@ -352,9 +431,9 @@ def read_snapshot_sources(
         digest.update(hashlib.sha256(data).digest())
         results.append((safe.as_posix(), data.decode("utf-8")))
     if (
-        len(results) != expected["file_count"] or
-        total != expected["total_bytes"] or
-        digest.hexdigest() != expected["sha256"]
+        len(results) != expected.file_count or
+        total != expected.total_bytes or
+        digest.hexdigest() != expected.sha256
     ):
         raise SnapshotValidationError("Snapshot checksum mismatch")
     return results

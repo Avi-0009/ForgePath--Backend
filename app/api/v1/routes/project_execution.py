@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 from dataclasses import asdict
 from datetime import datetime
 from typing import Annotated, Literal
@@ -14,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.user import User
@@ -69,7 +69,7 @@ async def run_project_tests(
     ))
     if found.scalar_one_or_none() is None:
         raise HTTPException(404, "Project not found or not ready.")
-    if os.getenv("FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS") != "1":
+    if not settings.forgepath_allow_direct_project_tests:
         raise HTTPException(409, "Direct execution is disabled. Queue tests in the dedicated Test Lab worker.")
     # Do not retain a database connection for the full test runtime.
     await db.rollback()

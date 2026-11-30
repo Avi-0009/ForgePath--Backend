@@ -30,12 +30,17 @@ class FakeDB:
 
 def _sources(monkeypatch):
     snapshot_id = uuid4()
-    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(snapshot_id=snapshot_id))
+    monkeypatch.setattr(
+        routes,
+        "read_snapshot_manifest",
+        lambda *_: SimpleNamespace(snapshot_id=snapshot_id, sha256="snapshot-sha"),
+    )
     monkeypatch.setattr(routes, "read_snapshot_sources", lambda *_: [
         ("app/auth.py", "def refresh_token():\n    return False"),
         ("app/tasks.py", "def create_task():\n    return refresh_token()"),
         ("docs/notes.md", "Documentation unrelated to login"),
     ])
+    return snapshot_id
 
 
 def test_ranker_is_deterministic_bounded_and_can_select_multiple_files():
@@ -140,7 +145,7 @@ def test_preview_requires_ownership_and_never_calls_ai(monkeypatch):
 
 
 def test_question_review_uses_one_ai_call_and_rejects_unsupported_findings(monkeypatch):
-    _sources(monkeypatch)
+    snapshot_id = _sources(monkeypatch)
     calls = []
 
     async def fake_generate_completion(**kwargs):
@@ -158,7 +163,9 @@ def test_question_review_uses_one_ai_call_and_rejects_unsupported_findings(monke
     monkeypatch.setattr(routes, "generate_completion", fake_generate_completion)
     project_id = uuid4()
     result = asyncio.run(routes.investigate_project_question(
-        project_id, routes.QuestionInvestigationRequest(question="refresh token", max_files=3),
+        project_id, routes.QuestionInvestigationRunRequest(
+            question="refresh token", max_files=3, expected_snapshot_id=snapshot_id,
+        ),
         SimpleNamespace(id=uuid4()), FakeDB(project_id)))
     assert len(calls) == 1
     assert result["ai_calls"] == 1
@@ -168,7 +175,7 @@ def test_question_review_uses_one_ai_call_and_rejects_unsupported_findings(monke
 
 
 def test_invalid_json_fails_explicitly(monkeypatch):
-    _sources(monkeypatch)
+    snapshot_id = _sources(monkeypatch)
 
     async def fake_generate_completion(**_kwargs):
         return SimpleNamespace(text="Not JSON")
@@ -177,6 +184,39 @@ def test_invalid_json_fails_explicitly(monkeypatch):
     project_id = uuid4()
     with pytest.raises(HTTPException) as exc:
         asyncio.run(routes.investigate_project_question(
-            project_id, routes.QuestionInvestigationRequest(question="refresh token"),
+            project_id, routes.QuestionInvestigationRunRequest(
+                question="refresh token", expected_snapshot_id=snapshot_id,
+            ),
             SimpleNamespace(id=uuid4()), FakeDB(project_id)))
     assert exc.value.status_code == 502
+
+
+def test_question_review_rejects_snapshot_replaced_during_provider_call(monkeypatch):
+    project_id, owner_id = uuid4(), uuid4()
+    original_id, replacement_id = uuid4(), uuid4()
+    manifests = iter([
+        SimpleNamespace(snapshot_id=original_id, sha256="original-sha"),
+        SimpleNamespace(snapshot_id=replacement_id, sha256="replacement-sha"),
+    ])
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: next(manifests))
+    monkeypatch.setattr(
+        routes,
+        "read_snapshot_sources",
+        lambda *_: [("main.py", "def main():\n    return 1\n")],
+    )
+
+    async def complete(**_kwargs):
+        return SimpleNamespace(text='{"summary":"Main returns one.","findings":[]}')
+
+    monkeypatch.setattr(routes, "generate_completion", complete)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes.investigate_project_question(
+            project_id,
+            routes.QuestionInvestigationRunRequest(
+                question="Explain main",
+                expected_snapshot_id=original_id,
+            ),
+            SimpleNamespace(id=owner_id),
+            FakeDB(project_id),
+        ))
+    assert exc.value.status_code == 409

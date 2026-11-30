@@ -97,7 +97,10 @@ def test_delete_refuses_when_index_store_is_unavailable(tmp_path, monkeypatch):
 
     class Database:
         async def execute(self, statement):
-            active_query = "project_test_jobs" in str(statement)
+            active_query = any(
+                table in str(statement)
+                for table in ("project_test_jobs", "project_reviews")
+            )
             return SimpleNamespace(scalar_one_or_none=lambda: None if active_query else SimpleNamespace(id=project))
         async def delete(self, _project):
             pytest.fail("DB project must be retained when cleanup is unavailable")

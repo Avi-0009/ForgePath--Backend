@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     # Set REFRESH_COOKIE_SECURE=false ONLY for trusted, HTTP-only local development.
     refresh_cookie_secure: bool = True
 
+    # Require users to configure a personal provider before persistent
+    # investigation conversations may make a completion request.
+    forgepath_investigation_require_byok: bool = False
+
+    # Keep synchronous Test Lab execution disabled unless an operator opts in
+    # for a trusted local development process with Docker access.
+    forgepath_allow_direct_project_tests: bool = False
+
     # Brevo transactional email configuration
     brevo_api_key: SecretStr
     brevo_sender_email: EmailStr
@@ -69,6 +77,15 @@ class Settings(BaseSettings):
     def validate_jwt_secret(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value()) < 32:
             raise ValueError("JWT_SECRET_KEY must contain at least 32 characters")
+        return value
+
+    @field_validator("password_reset_secret_key")
+    @classmethod
+    def validate_password_reset_secret(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value()) < 32:
+            raise ValueError(
+                "PASSWORD_RESET_SECRET_KEY must contain at least 32 characters"
+            )
         return value
 
     @property

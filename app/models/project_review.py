@@ -2,7 +2,17 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, Index, func, text
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -12,8 +22,19 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 class ProjectReview(Base):
     __tablename__ = "project_reviews"
-    __table_args__ = (Index("uq_project_reviews_active_user", "user_id", unique=True,
-                           postgresql_where=text("status IN ('queued','running')")),)
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','completed','partial','failed','interrupted')",
+            name="ck_project_reviews_status",
+        ),
+        Index(
+            "uq_project_reviews_active_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued','running')"),
+            sqlite_where=text("status IN ('queued','running')"),
+        ),
+    )
 
     lease_token: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

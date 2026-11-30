@@ -1,9 +1,8 @@
 """Read-only, cost-bounded initial codebase review worker.
 
-This worker never executes code and never modifies project files.
-
-FastAPI BackgroundTasks are suitable for development.
-Production deployment requires a durable external task queue.
+This worker never executes code and never modifies project files. Work is
+claimed from PostgreSQL by ``project_review_worker`` so API restarts do not
+discard queued reviews.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from app.core.user_ai_context import user_ai_choice
 from app.db.session import SessionLocal
 from app.services.project_review_jobs import write_owned_review, CALL_TIMEOUT_SECONDS, INTERRUPTED_MESSAGE
 
-from app.services.project_snapshots import read_snapshot_sources
+from app.services.project_snapshots import read_snapshot_manifest, read_snapshot_sources
 from app.services.project_review_findings import parse_review_response
 from app.services.user_ai_configuration import load_user_ai_choice
 
@@ -126,6 +125,32 @@ async def _update_review(review_id: UUID, lease_token: UUID, **values) -> None:
         if not await write_owned_review(db, review_id, lease_token, **values):
             raise ReviewLeaseLost()
 
+
+async def _snapshot_is_current(
+    user_id: UUID,
+    project_id: UUID,
+    snapshot_id: UUID,
+) -> bool:
+    current = await asyncio.to_thread(
+        read_snapshot_manifest,
+        user_id,
+        project_id,
+    )
+    return current is not None and current.snapshot_id == snapshot_id
+
+
+async def _interrupt_stale_review(review_id: UUID, lease_token: UUID) -> None:
+    await _update_review(
+        review_id,
+        lease_token,
+        status="interrupted",
+        error_message=(
+            "Project snapshot changed during the review. "
+            "Confirm a new review for the current snapshot."
+        ),
+    )
+
+
 async def run_initial_review(
     review_id: UUID,
     user_id: UUID,
@@ -139,6 +164,9 @@ async def run_initial_review(
         async with SessionLocal() as db:
             if not await write_owned_review(db, review_id, lease_token, claim=True, status="running"):
                 return
+        if not await _snapshot_is_current(user_id, project_id, snapshot_id):
+            await _interrupt_stale_review(review_id, lease_token)
+            return
         async with SessionLocal() as db:
             choice = await load_user_ai_choice(
                 db,
@@ -191,6 +219,9 @@ async def run_initial_review(
                 batches,
                 start=1,
             ):
+                if not await _snapshot_is_current(user_id, project_id, snapshot_id):
+                    await _interrupt_stale_review(review_id, lease_token)
+                    return
                 await _update_review(review_id, lease_token, ai_calls=index)
                 answer = await asyncio.wait_for(generate_completion(
                     instructions=(
@@ -219,6 +250,10 @@ async def run_initial_review(
                     ),
                     max_output_tokens=MAX_OUTPUT_TOKENS_PER_CALL,
                 ), timeout=CALL_TIMEOUT_SECONDS)
+
+                if not await _snapshot_is_current(user_id, project_id, snapshot_id):
+                    await _interrupt_stale_review(review_id, lease_token)
+                    return
 
                 parsed = parse_review_response(
                     answer.text,
@@ -258,6 +293,9 @@ async def run_initial_review(
                     ),
                 )
 
+        if not await _snapshot_is_current(user_id, project_id, snapshot_id):
+            await _interrupt_stale_review(review_id, lease_token)
+            return
         await _update_review(
             review_id, lease_token,
             status=(

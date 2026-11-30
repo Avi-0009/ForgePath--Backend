@@ -31,6 +31,16 @@ async def database(tmp_path, monkeypatch):
         await connection.execute(text("CREATE TABLE users (id CHAR(32) PRIMARY KEY)"))
         await connection.run_sync(Project.__table__.create)
         await connection.run_sync(ProjectTestJob.__table__.create)
+        # This focused SQLite fixture does not create the PostgreSQL JSONB
+        # review model, but project removal still needs its active-job guard.
+        await connection.execute(text("""
+            CREATE TABLE project_reviews (
+                id CHAR(32) PRIMARY KEY,
+                user_id CHAR(32) NOT NULL,
+                project_id CHAR(32) NOT NULL,
+                status VARCHAR(20) NOT NULL
+            )
+        """))
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(worker, "SessionLocal", sessions)
     owner, project_id, snapshot_id = uuid4(), uuid4(), uuid4()
