@@ -21,7 +21,7 @@ from app.core.ai_provider import AIProviderError, generate_completion
 from app.core.ai_usage_context import ai_usage_context
 from app.db.session import get_db
 from app.models.user import User
-from app.services.embedding_service import EmbeddingError
+from app.services.embedding_service import EmbeddingAuthorizationError, EmbeddingError
 from app.services.project_investigation_answer import validate_investigation_answer
 from app.services.project_investigation_context import (
     has_nonempty_source_context,
@@ -89,6 +89,8 @@ async def _verified_semantic_hits(
     namespace = snapshot_vector_namespace(service, user.id, project_id, manifest.snapshot_id)
     try:
         results = await service.search(question, top_k=8, workspace_root=namespace)
+    except EmbeddingAuthorizationError as exc:
+        raise HTTPException(424, "Semantic context credential was rejected") from exc
     except (EmbeddingError, VectorStoreError, ValueError) as exc:
         raise HTTPException(502, "Semantic context retrieval failed") from exc
 

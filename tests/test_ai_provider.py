@@ -9,6 +9,7 @@ from app.core.ai_provider import (
     AIProviderError,
     AIUsage,
 )
+from app.core.user_ai_context import UserAIChoice, user_ai_choice
 
 
 class FakeResponse:
@@ -78,12 +79,13 @@ def run(coro):
 # ---------------------------------------------------------------------------
 
 
-def test_model_registry_contains_three_supported_providers():
+def test_model_registry_contains_four_supported_providers():
     profiles = ai_provider.list_available_models()
 
     assert {profile.provider for profile in profiles} == {
         "nvidia",
         "openai",
+        "anthropic",
         "huggingface",
     }
     assert ai_provider.DEFAULT_MODEL_ID in ai_provider.MODEL_PROFILES
@@ -457,6 +459,38 @@ def test_generate_completion_uses_nvidia_adapter(monkeypatch):
     assert captured["payload"]["messages"][0]["role"] == "system"
 
 
+def test_personal_nvidia_never_substitutes_platform_key(monkeypatch):
+    captured = {}
+
+    async def no_database_usage(**_kwargs):
+        return None
+
+    monkeypatch.setattr(ai_provider, "_record_completion_usage_best_effort", no_database_usage)
+
+    async def fake_post_json(**kwargs):
+        captured.update(kwargs)
+        return {
+            "choices": [{"message": {"content": "personal NVIDIA"}}],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(ai_provider, "_post_json", fake_post_json)
+    monkeypatch.setattr(
+        ai_provider, "_get_api_key",
+        lambda *_names: pytest.fail("Platform key must not be resolved"),
+    )
+    with user_ai_choice(UserAIChoice(
+        "nvidia", "nvidia/personal-model", "personal-nvidia-key"
+    )):
+        result = run(ai_provider.generate_completion(
+            instructions="Be precise.", prompt="Inspect this project.",
+        ))
+
+    assert result.text == "personal NVIDIA"
+    assert captured["api_key"] == "personal-nvidia-key"
+    assert captured["payload"]["model"] == "nvidia/personal-model"
+
+
 def test_generate_completion_uses_openai_adapter(monkeypatch):
     captured = {}
 
@@ -475,17 +509,16 @@ def test_generate_completion_uses_openai_adapter(monkeypatch):
         }
 
     monkeypatch.setattr(ai_provider, "_post_json", fake_post_json)
-    monkeypatch.setattr(ai_provider, "_get_api_key", lambda *names: "test-openai-key")
-
-    result = run(
-        ai_provider.generate_completion(
-            instructions="Be precise.",
-            prompt="Explain this code.",
-            model_id="openai.gpt-6-luna",
-            max_output_tokens=20_000,
-            reasoning_effort="high",
+    with user_ai_choice(UserAIChoice("openai", "gpt-6-luna", "test-openai-key")):
+        result = run(
+            ai_provider.generate_completion(
+                instructions="Be precise.",
+                prompt="Explain this code.",
+                model_id="openai.gpt-6-luna",
+                max_output_tokens=20_000,
+                reasoning_effort="high",
+            )
         )
-    )
 
     assert result.text == "OpenAI response"
     assert result.provider == "openai"
@@ -497,9 +530,8 @@ def test_generate_completion_uses_openai_adapter(monkeypatch):
     assert captured["payload"]["reasoning"] == {"effort": "high"}
 
 
-def test_generate_completion_uses_huggingface_and_hg_token(monkeypatch):
+def test_generate_completion_uses_personal_huggingface_key(monkeypatch):
     captured = {}
-    requested_keys = []
 
     async def fake_post_json(**kwargs):
         captured.update(kwargs)
@@ -520,29 +552,115 @@ def test_generate_completion_uses_huggingface_and_hg_token(monkeypatch):
         }
 
     monkeypatch.setattr(ai_provider, "_post_json", fake_post_json)
-    monkeypatch.setattr(
-        ai_provider,
-        "_get_api_key",
-        lambda *names: requested_keys.append(names) or "test-hf-token",
-    )
-
-    result = run(
-        ai_provider.generate_completion(
-            instructions="Be a coding assistant.",
-            prompt="Inspect this project.",
-            model_id="huggingface.qwen3-coder-next",
+    with user_ai_choice(UserAIChoice(
+        "huggingface", "Qwen/Qwen3-Coder-Next", "test-hf-token"
+    )):
+        result = run(
+            ai_provider.generate_completion(
+                instructions="Be a coding assistant.",
+                prompt="Inspect this project.",
+                model_id="huggingface.qwen3-coder-next",
+            )
         )
-    )
 
     assert result.text == "Hugging Face response"
     assert result.provider == "huggingface"
     assert result.usage.total_tokens == 33
-    assert requested_keys == [
-        ("HG_TOKEN", "HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN")
-    ]
+    assert captured["api_key"] == "test-hf-token"
     assert captured["url"] == ai_provider.HUGGINGFACE_CHAT_URL
     assert captured["payload"]["model"] == "Qwen/Qwen3-Coder-Next"
     assert captured["payload"]["stream"] is False
+
+
+def test_generate_completion_uses_personal_anthropic_key(monkeypatch):
+    captured = {}
+
+    async def fake_post_json(**kwargs):
+        captured.update(kwargs)
+        return {
+            "id": "msg-anthropic-1",
+            "content": [{"type": "text", "text": "Anthropic response"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 7},
+        }
+
+    monkeypatch.setattr(ai_provider, "_post_json", fake_post_json)
+    with user_ai_choice(UserAIChoice(
+        "anthropic", "claude-sonnet-4-5", "test-anthropic-key"
+    )):
+        result = run(ai_provider.generate_completion(
+            instructions="Be precise.",
+            prompt="Inspect this project.",
+        ))
+
+    assert result.text == "Anthropic response"
+    assert result.provider == "anthropic"
+    assert result.finish_reason == "end_turn"
+    assert result.usage.total_tokens == 19
+    assert captured["url"] == ai_provider.ANTHROPIC_MESSAGES_URL
+    assert captured["api_key"] == "test-anthropic-key"
+    assert captured["extra_headers"]["x-api-key"] == "test-anthropic-key"
+    assert captured["payload"]["model"] == "claude-sonnet-4-5"
+
+
+def test_anthropic_http_request_never_uses_bearer_authorization(monkeypatch):
+    clients = install_fake_client(monkeypatch, response=FakeResponse(payload={}))
+    run(ai_provider._post_json(
+        url=ai_provider.ANTHROPIC_MESSAGES_URL,
+        api_key="personal-anthropic-key",
+        payload={"model": "claude-sonnet-4-5"},
+        provider_name="Anthropic",
+        extra_headers={
+            "x-api-key": "personal-anthropic-key",
+            "anthropic-version": ai_provider.ANTHROPIC_API_VERSION,
+        },
+    ))
+
+    headers = clients[0].request_data["headers"]
+    assert "Authorization" not in headers
+    assert headers["x-api-key"] == "personal-anthropic-key"
+
+
+@pytest.mark.parametrize("model_id", [
+    "openai.gpt-6-luna",
+    "anthropic.claude-sonnet",
+    "huggingface.qwen3-coder-next",
+])
+def test_non_nvidia_models_never_use_platform_credentials(monkeypatch, model_id):
+    requested_keys = []
+    monkeypatch.setattr(
+        ai_provider,
+        "_get_api_key",
+        lambda *names: requested_keys.append(names) or "unexpected-platform-key",
+    )
+
+    with pytest.raises(AIProviderError, match="personal API key"):
+        run(ai_provider.generate_completion(
+            instructions="Be precise.",
+            prompt="Inspect this project.",
+            model_id=model_id,
+        ))
+
+    assert requested_keys == []
+
+
+def test_explicit_model_cannot_bypass_personal_provider_scope(monkeypatch):
+    requested_keys = []
+    monkeypatch.setattr(
+        ai_provider,
+        "_get_api_key",
+        lambda *names: requested_keys.append(names) or "unexpected-platform-key",
+    )
+
+    with user_ai_choice(UserAIChoice("openai", "gpt-6-luna", "personal-key")):
+        with pytest.raises(AIProviderError, match="does not match"):
+            run(ai_provider.generate_completion(
+                instructions="Be precise.",
+                prompt="Inspect this project.",
+                model_id="nvidia.nemotron-3-ultra",
+            ))
+
+    assert requested_keys == []
 
 
 def test_generate_completion_rejects_empty_instructions():

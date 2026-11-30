@@ -63,6 +63,17 @@ def test_configuration_update_rejects_unknown_fields():
         })
 
 
+def test_configuration_update_accepts_anthropic_byok():
+    payload = routes.ConfigurationUpdate.model_validate({
+        "provider": "anthropic",
+        "model_identifier": "claude-sonnet-4-5",
+        "api_key": "personal-anthropic-key",
+    })
+
+    assert payload.provider == "anthropic"
+    assert payload.model_identifier == "claude-sonnet-4-5"
+
+
 @pytest.mark.parametrize(
     "api_key",
     ["line\nbreak", "tab\tkey", "space key", "non-ascii-kéy"],

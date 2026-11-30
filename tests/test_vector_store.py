@@ -6,8 +6,17 @@ from app.services.workspace_chunking import WorkspaceChunk
 from app.services.vector_store import (
     ChromaVectorStore,
     VectorStoreConfigurationError,
+    compatible_collection_name,
     create_chunk_id,
 )
+
+
+def test_compatible_collection_names_are_stable_and_model_scoped():
+    first = compatible_collection_name("nvidia:model-a", 2048)
+    assert first == compatible_collection_name("nvidia:model-a", 2048)
+    assert first.startswith("forgepath_code_v2_")
+    assert first != compatible_collection_name("openai:model-a", 2048)
+    assert first != compatible_collection_name("nvidia:model-a", 1536)
 
 
 @pytest.fixture

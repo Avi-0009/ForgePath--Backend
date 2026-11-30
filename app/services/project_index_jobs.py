@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from app.core.ai_usage_context import ai_usage_context
 from app.services.project_semantic_index import index_lifecycle_lock, index_project_snapshot
 from app.services.project_snapshots import read_snapshot_manifest
+from app.services.embedding_service import EmbeddingAuthorizationError
 from app.services.workspace_indexing import WorkspaceIndexingService
 
 logger = logging.getLogger(__name__)
@@ -90,7 +91,14 @@ class ProjectIndexJobManager:
                 job = self.get(user_id, project_id, job_id)
             except (ValueError, KeyError, OSError, json.JSONDecodeError):
                 continue
-            if job and job.get("snapshot_id") == str(snapshot_id):
+            if (job and job.get("snapshot_id") == str(snapshot_id)
+                    and job.get("embedding_model") == getattr(
+                        self.service.vector_store, "embedding_model", "unknown"
+                    )
+                    and job.get("embedding_dimensions") == getattr(self.service.vector_store, "dimensions", 0)
+                    and job.get("collection_name") == getattr(
+                        self.service.vector_store, "collection_name", "forgepath_code_v1"
+                    )):
                 if latest_job is None or job["created_at"] > latest_job["created_at"]:
                     latest_job = job
         return latest_job
@@ -109,6 +117,11 @@ class ProjectIndexJobManager:
         job = {
             "job_id": str(job_id), "user_id": str(user_id), "project_id": str(project_id),
             "snapshot_id": str(snapshot_id), "status": "queued",
+            "embedding_model": getattr(self.service.vector_store, "embedding_model", "unknown"),
+            "embedding_dimensions": getattr(self.service.vector_store, "dimensions", 0),
+            "collection_name": getattr(
+                self.service.vector_store, "collection_name", "forgepath_code_v1"
+            ),
             "files_done": 0, "total_files": sum(bool(content.strip()) for _, content in sources),
             "chunks_embedded": 0, "estimated_chunks": total_chunks,
             "message": "Waiting to start", "created_at": _now(), "updated_at": _now(),
@@ -143,6 +156,11 @@ class ProjectIndexJobManager:
         except asyncio.CancelledError:
             self._update(job, status="interrupted", message="Indexing was interrupted. Confirm to retry.")
             raise
+        except EmbeddingAuthorizationError:
+            self._update(
+                job, status="failed",
+                message="NVIDIA embedding credential was rejected. Check backend configuration.",
+            )
         except Exception:
             logger.exception("Background project indexing failed")
             self._update(job, status="failed", message="Indexing failed. Confirm to retry.")

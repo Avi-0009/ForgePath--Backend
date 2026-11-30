@@ -17,7 +17,7 @@ from app.core.ai_usage_context import ai_usage_context
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.user import User
-from app.services.embedding_service import EmbeddingError
+from app.services.embedding_service import EmbeddingAuthorizationError, EmbeddingError
 from app.services.project_semantic_index import (
     estimate_snapshot_chunks, index_project_snapshot, is_snapshot_index_ready,
     snapshot_vector_namespace, index_lifecycle_lock, remove_project_semantic_indexes,
@@ -149,12 +149,17 @@ async def get_project_semantic_status(
     if service is None:
         return {"status": "disabled", "snapshot_id": str(manifest.snapshot_id),
                 "file_count": manifest.file_count, "estimated_chunks": None,
-                "message": "Configure EMBEDDING_PROVIDER=openai and OPENAI_API_KEY on the backend."}
+                "message": "Configure EMBEDDING_PROVIDER=nvidia and NVIDIA_API_KEY on the backend."}
     ready = await asyncio.to_thread(
         is_snapshot_index_ready, service, user.id, project_id,
         manifest.snapshot_id, manifest.sha256, manifest.file_count,
     )
-    return {"status": "ready" if ready else "not_indexed",
+    receipt_path = (
+        service.vector_store.persist_directory / "project-index-receipts"
+        / str(user.id) / str(project_id) / f"{manifest.snapshot_id}.json"
+    )
+    status = "ready" if ready else ("reindex_required" if receipt_path.is_file() else "not_indexed")
+    return {"status": status,
             "snapshot_id": str(manifest.snapshot_id), "file_count": manifest.file_count,
             "estimated_chunks": None,
             "embedding_model": service.vector_store.embedding_model}
@@ -209,6 +214,8 @@ async def create_project_semantic_index(
                 result = await index_project_snapshot(
                     service, user.id, project_id, manifest.snapshot_id, manifest.sha256, sources,
                 )
+        except EmbeddingAuthorizationError:
+            raise HTTPException(424, "NVIDIA embedding credential was rejected") from None
         except (EmbeddingError, VectorStoreError, OSError, ValueError):
             logger.exception("Project semantic indexing failed")
             raise HTTPException(502, "Project semantic indexing failed; no ready index was recorded") from None
@@ -238,6 +245,8 @@ async def search_project_semantic_index(
     allowed = dict(sources)
     try:
         hits = await service.search(payload.query, top_k=payload.top_k, workspace_root=namespace)
+    except EmbeddingAuthorizationError:
+        raise HTTPException(424, "NVIDIA embedding credential was rejected") from None
     except (EmbeddingError, VectorStoreError, ValueError):
         raise HTTPException(502, "Semantic search failed") from None
     verified = []

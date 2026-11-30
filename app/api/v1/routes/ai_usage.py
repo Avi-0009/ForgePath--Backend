@@ -92,6 +92,7 @@ async def get_usage_events(
     provider: Literal[
         "nvidia",
         "openai",
+        "anthropic",
         "huggingface",
     ] | None = None,
     model_id: str | None = Query(default=None, max_length=128),

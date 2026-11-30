@@ -81,7 +81,14 @@ def remove_project_semantic_indexes(
         if version == keep_snapshot_id:
             continue
         namespace = snapshot_vector_namespace(service, user_id, project_id, version)
-        deleted_vectors += service.vector_store.delete_workspace(namespace)
+        delete_all = getattr(
+            service.vector_store, "delete_workspace_across_forgepath_collections", None
+        )
+        deleted_vectors += (
+            delete_all(namespace)
+            if delete_all is not None
+            else service.vector_store.delete_workspace(namespace)
+        )
         receipt = _receipt_path(service, user_id, project_id, version)
         if receipt.is_symlink() or (getattr(receipt, "is_junction", None) and receipt.is_junction()):
             raise OSError("Unsafe project index receipt")
@@ -100,6 +107,8 @@ def _expected_receipt(
         "snapshot_sha256": manifest_sha256,
         "file_count": file_count,
         "embedding_model": service.vector_store.embedding_model,
+        "embedding_dimensions": getattr(service.vector_store, "dimensions", 0),
+        "collection_name": getattr(service.vector_store, "collection_name", "forgepath_code_v1"),
     }
 
 
@@ -126,7 +135,7 @@ def is_snapshot_index_ready(
         return False
     # Old receipts cannot prove completeness; explicit re-confirmation upgrades
     # them, reusing complete existing vectors without unnecessary embedding calls.
-    if recorded.get("receipt_version") != 2:
+    if recorded.get("receipt_version") != 3:
         return False
     namespace = snapshot_vector_namespace(service, user_id, project_id, snapshot_id)
     try:
@@ -206,7 +215,7 @@ async def index_project_snapshot(
     if set(actual_ids) != expected_ids or len(actual_ids) != len(expected_ids):
         raise ValueError("Semantic index vector inventory could not be verified")
     receipt_data = _expected_receipt(service, snapshot_id, manifest_sha256, len(sources))
-    receipt_data.update(receipt_version=2, chunk_count=len(expected_ids),
+    receipt_data.update(receipt_version=3, chunk_count=len(expected_ids),
                         chunk_ids_sha256=_inventory_digest(expected_ids))
     receipt = _receipt_path(service, user_id, project_id, snapshot_id)
     receipt.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

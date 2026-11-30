@@ -11,6 +11,12 @@ class EmbeddingConfigurationError(EmbeddingError):
 class EmbeddingProviderError(EmbeddingError):
     """The embedding provider returned an invalid result."""
 
+class EmbeddingAuthorizationError(EmbeddingProviderError):
+    """The configured embedding credential was rejected."""
+
+class EmbeddingTransientError(EmbeddingProviderError):
+    """The embedding provider failed in a retryable or temporary way."""
+
 class EmbeddingProvider(Protocol):
     """
     Standard interface implemented by every embedding provider.
@@ -40,6 +46,9 @@ class EmbeddingProvider(Protocol):
         self,
         text: str,
     ) -> list[float]:
+        ...
+
+    async def close(self) -> None:
         ...
 
 

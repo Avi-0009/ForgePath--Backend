@@ -76,6 +76,7 @@ def test_disabled_provider_can_delete_existing_vectors(storage, monkeypatch):
     collection = Mock()
     collection.get.return_value = {"ids": ["owned-vector"]}
     client = Mock()
+    client.list_collections.return_value = [SimpleNamespace(name=cleanup.COLLECTION_NAME)]
     client.get_collection.return_value = collection
     factory = Mock(return_value=client)
     monkeypatch.setattr(cleanup.chromadb, "PersistentClient", factory)
@@ -84,6 +85,52 @@ def test_disabled_provider_can_delete_existing_vectors(storage, monkeypatch):
     client.get_collection.assert_called_once_with(cleanup.COLLECTION_NAME, embedding_function=None)
     collection.get.assert_called_once_with(where={"workspace_root": "owned-namespace"}, include=[])
     collection.delete.assert_called_once_with(ids=["owned-vector"])
+    client.close.assert_called_once()
+
+
+def test_disabled_provider_deletes_owned_vectors_from_legacy_and_current_collections(storage, monkeypatch):
+    directory = storage / "vectors"
+    directory.mkdir()
+    (directory / "chroma.sqlite3").touch()
+    legacy = Mock()
+    current = Mock()
+    unrelated = Mock()
+    legacy.get.return_value = {"ids": ["legacy-owned"]}
+    current.get.return_value = {"ids": ["current-owned"]}
+    client = Mock()
+    current_name = f"{cleanup.COLLECTION_PREFIX}0123456789abcdef"
+    client.list_collections.return_value = [
+        SimpleNamespace(name=cleanup.COLLECTION_NAME),
+        SimpleNamespace(name=current_name),
+        SimpleNamespace(name="unrelated_collection"),
+    ]
+    client.get_collection.side_effect = lambda name, **_: {
+        cleanup.COLLECTION_NAME: legacy,
+        current_name: current,
+    }[name]
+    monkeypatch.setattr(cleanup.chromadb, "PersistentClient", Mock(return_value=client))
+
+    with cleanup.deletion_index_service(None) as service:
+        assert service.vector_store.delete_workspace("owned-namespace") == 2
+
+    assert client.get_collection.call_count == 2
+    legacy.delete.assert_called_once_with(ids=["legacy-owned"])
+    current.delete.assert_called_once_with(ids=["current-owned"])
+    unrelated.delete.assert_not_called()
+
+
+def test_cleanup_refuses_when_a_listed_collection_disappears(storage, monkeypatch):
+    directory = storage / "vectors"
+    directory.mkdir()
+    (directory / "chroma.sqlite3").touch()
+    client = Mock()
+    client.list_collections.return_value = [SimpleNamespace(name=cleanup.COLLECTION_NAME)]
+    client.get_collection.side_effect = RuntimeError("collection unavailable")
+    monkeypatch.setattr(cleanup.chromadb, "PersistentClient", Mock(return_value=client))
+
+    with pytest.raises(VectorStoreError, match="cleanup failed"):
+        with cleanup.deletion_index_service(None):
+            pytest.fail("Cleanup must not proceed with missing vectors")
     client.close.assert_called_once()
 
 

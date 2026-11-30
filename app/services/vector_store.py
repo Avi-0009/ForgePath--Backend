@@ -13,6 +13,7 @@ from app.services.workspace_chunking import WorkspaceChunk
 
 
 COLLECTION_NAME = "forgepath_code_v1"
+COLLECTION_PREFIX = "forgepath_code_v2_"
 DEFAULT_BATCH_SIZE = 128
 
 
@@ -77,6 +78,12 @@ def create_chunk_id(chunk: WorkspaceChunk) -> str:
     return hashlib.sha256(
         identity.encode("utf-8")
     ).hexdigest()
+
+
+def compatible_collection_name(embedding_model: str, dimensions: int) -> str:
+    """Return a stable collection name without exposing model identifiers."""
+    identity = f"{embedding_model.strip()}\0{dimensions}".encode("utf-8")
+    return f"{COLLECTION_PREFIX}{hashlib.sha256(identity).hexdigest()[:16]}"
 
 
 class ChromaVectorStore:
@@ -200,6 +207,29 @@ class ChromaVectorStore:
                 "model. Re-index the workspace into a compatible "
                 "collection before switching models."
             )
+
+    def delete_workspace_across_forgepath_collections(self, workspace_root: str) -> int:
+        """Delete one owned namespace from recognized current and legacy collections."""
+        if not workspace_root:
+            raise ValueError("workspace_root cannot be empty.")
+        deleted = 0
+        try:
+            for listed in self._client.list_collections():
+                name = listed if isinstance(listed, str) else getattr(listed, "name", "")
+                if name != COLLECTION_NAME and not name.startswith(COLLECTION_PREFIX):
+                    continue
+                collection = self._client.get_collection(name, embedding_function=None)
+                ids = collection.get(
+                    where={"workspace_root": workspace_root}, include=[]
+                )["ids"]
+                if ids:
+                    collection.delete(ids=ids)
+                    deleted += len(ids)
+            return deleted
+        except Exception as exc:
+            raise VectorStoreOperationError(
+                "Could not delete workspace vectors from ForgePath collections."
+            ) from exc
 
     def _validate_vector(
         self,

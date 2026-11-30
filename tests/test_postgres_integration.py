@@ -347,8 +347,25 @@ async def test_alembic_version_exists(migrated_database):
 
             revisions = result.scalars().all()
 
-            assert revisions == ["b7c4e9a12f30"]
+            assert revisions == ["d91f4a7c2e10"]
 
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_personal_ai_provider_constraint_includes_anthropic(migrated_database):
+    engine = create_async_engine(migrated_database)
+    try:
+        async with engine.connect() as connection:
+            definition = (await connection.execute(text("""
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conrelid = 'user_ai_configurations'::regclass
+                  AND conname = 'ck_user_ai_provider'
+            """))).scalar_one()
+        for provider in ("nvidia", "openai", "anthropic", "huggingface"):
+            assert provider in definition
     finally:
         await engine.dispose()
 

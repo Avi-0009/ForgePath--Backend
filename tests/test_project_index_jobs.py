@@ -63,6 +63,21 @@ def test_running_job_is_marked_interrupted_after_restart(tmp_path):
     assert restored["status"] == "interrupted"
 
 
+def test_latest_ignores_jobs_from_an_incompatible_embedding_model(tmp_path):
+    user, project, snapshot, job_id = uuid4(), uuid4(), uuid4(), uuid4()
+    manager = _manager(tmp_path)
+    manager._save({
+        "job_id": str(job_id), "user_id": str(user), "project_id": str(project),
+        "snapshot_id": str(snapshot), "status": "completed",
+        "embedding_model": "openai:legacy", "embedding_dimensions": 1536,
+        "collection_name": "forgepath_code_v1",
+        "created_at": "2026-11-22T00:00:00+00:00",
+        "updated_at": "2026-11-22T00:00:00+00:00", "message": "Index ready",
+    })
+
+    assert manager.latest(user, project, snapshot) is None
+
+
 def test_stale_snapshot_is_refused_before_embedding(tmp_path, monkeypatch):
     user, project, snapshot = uuid4(), uuid4(), uuid4()
     manager = _manager(tmp_path)

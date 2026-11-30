@@ -14,8 +14,8 @@ from app.core.config import settings
 from app.db.session import get_db
 
 from app.services.embedding_service import EmbeddingService
-from app.services.openai_embedding_provider import OpenAIEmbeddingProvider
-from app.services.vector_store import ChromaVectorStore
+from app.services.nvidia_embedding_provider import NvidiaEmbeddingProvider
+from app.services.vector_store import ChromaVectorStore, compatible_collection_name
 from app.services.workspace_indexing import (
     WorkspaceIndexingService,
     get_embedding_model_identifier,
@@ -51,20 +51,27 @@ async def lifespan(app: FastAPI):
             )
 
         elif settings.embedding_provider == "openai":
+            logger.warning(
+                "Legacy EMBEDDING_PROVIDER=openai is disabled. "
+                "Set EMBEDDING_PROVIDER=nvidia to enable semantic indexing."
+            )
+
+        elif settings.embedding_provider == "nvidia":
 
             if (
-                settings.openai_api_key is None
-                or not settings.openai_api_key.get_secret_value().strip()
+                settings.nvidia_api_key is None
+                or not settings.nvidia_api_key.get_secret_value().strip()
             ):
                 raise RuntimeError(
-                    "OPENAI_API_KEY is required when "
-                    "EMBEDDING_PROVIDER=openai."
+                    "NVIDIA_API_KEY is required when "
+                    "EMBEDDING_PROVIDER=nvidia."
                 )
 
-            embedding_provider = OpenAIEmbeddingProvider(
-                api_key=settings.openai_api_key.get_secret_value(),
+            embedding_provider = NvidiaEmbeddingProvider(
+                api_key=settings.nvidia_api_key.get_secret_value(),
                 model_name=settings.embedding_model,
                 dimensions=settings.embedding_dimensions,
+                max_batch_inputs=settings.embedding_batch_size,
             )
 
             embedding_service = EmbeddingService(
@@ -76,6 +83,10 @@ async def lifespan(app: FastAPI):
                 dimensions=embedding_service.dimensions,
                 embedding_model=get_embedding_model_identifier(
                     embedding_service
+                ),
+                collection_name=compatible_collection_name(
+                    get_embedding_model_identifier(embedding_service),
+                    embedding_service.dimensions,
                 ),
             )
 

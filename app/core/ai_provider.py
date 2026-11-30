@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Provider/model registry
 
-AIProviderName: TypeAlias = Literal["nvidia", "openai", "huggingface"]
+AIProviderName: TypeAlias = Literal["nvidia", "openai", "anthropic", "huggingface"]
 ReasoningEffort: TypeAlias = Literal["none", "low", "medium", "high", "xhigh", "max"]
 
 
@@ -74,6 +74,18 @@ MODEL_PROFILES: dict[str, AIModelProfile] = {
         reasoning_efforts=("none", "low", "medium", "high", "xhigh", "max"),
         default_reasoning_effort="medium",
     ),
+    "anthropic.claude-sonnet": AIModelProfile(
+        model_id="anthropic.claude-sonnet",
+        provider="anthropic",
+        api_model="claude-sonnet-4-5",
+        display_name="Anthropic Claude Sonnet",
+        description="Personal BYOK model for reasoning and coding workflows.",
+        context_window_tokens=200_000,
+        max_output_tokens=64_000,
+        default_max_output_tokens=16_384,
+        reasoning_efforts=(),
+        default_reasoning_effort=None,
+    ),
     "huggingface.qwen3-coder-next": AIModelProfile(
         model_id="huggingface.qwen3-coder-next",
         provider="huggingface",
@@ -92,6 +104,7 @@ MODEL_PROFILES: dict[str, AIModelProfile] = {
 _DEFAULT_MODEL_BY_PROVIDER: dict[AIProviderName, str] = {
     "nvidia": "nvidia.nemotron-3-ultra",
     "openai": "openai.gpt-6-luna",
+    "anthropic": "anthropic.claude-sonnet",
     "huggingface": "huggingface.qwen3-coder-next",
 }
 
@@ -108,7 +121,9 @@ CONNECT_TIMEOUT_SECONDS = 20.0
 
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 HUGGINGFACE_CHAT_URL = "https://router.huggingface.co/v1/chat/completions"
+ANTHROPIC_API_VERSION = "2023-06-01"
 
 
 # Result types and errors
@@ -270,6 +285,7 @@ async def _post_json(
     api_key: str,
     payload: dict,
     provider_name: str,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict:
     timeout = httpx.Timeout(
         REQUEST_TIMEOUT_SECONDS,
@@ -278,13 +294,17 @@ async def _post_json(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            if extra_headers is not None:
+                headers.update(extra_headers)
+                headers.pop("Authorization", None)
             response = await client.post(
                 url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
+                headers=headers,
                 json=payload,
             )
             response.raise_for_status()
@@ -400,6 +420,22 @@ def _extract_chat_completion_text(response: dict, provider_name: str) -> str:
     raise AIProviderError(f"{provider_name} returned no text output.")
 
 
+def _extract_anthropic_text(response: dict) -> str:
+    content = response.get("content")
+    if not isinstance(content, list):
+        raise AIProviderError("Anthropic returned an invalid message.")
+    text = "".join(
+        item["text"]
+        for item in content
+        if isinstance(item, dict)
+        and item.get("type") == "text"
+        and isinstance(item.get("text"), str)
+    ).strip()
+    if not text:
+        raise AIProviderError("Anthropic returned no text output.")
+    return text
+
+
 def _read_nonnegative_int(source: object, *keys: str) -> int | None:
     if not isinstance(source, dict):
         return None
@@ -469,6 +505,10 @@ def _extract_finish_reason(response: dict, provider: AIProviderName) -> str | No
         # The Responses API does not use the Chat Completions finish_reason field.
         return None
 
+    if provider == "anthropic":
+        value = response.get("stop_reason")
+        return value if isinstance(value, str) else None
+
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         return None
@@ -491,7 +531,7 @@ async def _request_openai(
     prompt: str,
     max_output_tokens: int,
     reasoning_effort: str | None,
-    api_key: str | None = None,
+    api_key: str,
 ) -> dict:
     payload: dict = {
         "model": profile.api_model,
@@ -505,7 +545,7 @@ async def _request_openai(
 
     return await _post_json(
         url=OPENAI_RESPONSES_URL,
-        api_key=api_key or _get_api_key("OPENAI_API_KEY"),
+        api_key=api_key,
         payload=payload,
         provider_name="OpenAI",
     )
@@ -518,7 +558,7 @@ async def _request_nvidia(
     prompt: str,
     max_output_tokens: int,
     reasoning_effort: str | None,
-    api_key: str | None = None,
+    api_key: str,
 ) -> dict:
     payload: dict = {
         "model": profile.api_model,
@@ -540,7 +580,7 @@ async def _request_nvidia(
 
     return await _post_json(
         url=NVIDIA_CHAT_URL,
-        api_key=api_key or _get_api_key("NVIDIA_API_KEY"),
+        api_key=api_key,
         payload=payload,
         provider_name="NVIDIA",
     )
@@ -553,7 +593,7 @@ async def _request_huggingface(
     prompt: str,
     max_output_tokens: int,
     reasoning_effort: str | None,
-    api_key: str | None = None,
+    api_key: str,
 ) -> dict:
     # Qwen3-Coder-Next is configured as a non-thinking model in this registry.
     if reasoning_effort is not None:
@@ -563,11 +603,7 @@ async def _request_huggingface(
 
     return await _post_json(
         url=HUGGINGFACE_CHAT_URL,
-        api_key=api_key or _get_api_key(
-            "HG_TOKEN",
-            "HF_TOKEN",
-            "HUGGINGFACEHUB_API_TOKEN",
-        ),
+        api_key=api_key,
         payload={
             "model": profile.api_model,
             "messages": [
@@ -578,6 +614,58 @@ async def _request_huggingface(
             "stream": False,
         },
         provider_name="Hugging Face",
+    )
+
+
+async def _request_anthropic(
+    *,
+    profile: AIModelProfile,
+    instructions: str,
+    prompt: str,
+    max_output_tokens: int,
+    reasoning_effort: str | None,
+    api_key: str,
+) -> dict:
+    if reasoning_effort is not None:
+        raise ValueError(
+            f"{profile.display_name} does not support a reasoning_effort setting."
+        )
+    return await _post_json(
+        url=ANTHROPIC_MESSAGES_URL,
+        api_key=api_key,
+        payload={
+            "model": profile.api_model,
+            "system": instructions,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_output_tokens,
+        },
+        provider_name="Anthropic",
+        extra_headers={
+            "x-api-key": api_key,
+            "anthropic-version": ANTHROPIC_API_VERSION,
+        },
+    )
+
+
+def _resolve_request_api_key(profile: AIModelProfile) -> str:
+    """Authorize one request without ever crossing provider credential scopes."""
+    choice = get_user_ai_choice()
+    if choice is not None:
+        if choice.provider != profile.provider:
+            raise AIProviderError(
+                "The selected model does not match the configured personal AI provider."
+            )
+        key = choice.api_key.strip()
+        if not key:
+            raise AIProviderError("The configured personal AI credential is unavailable.")
+        return key
+
+    if profile.provider == "nvidia":
+        return _get_api_key("NVIDIA_API_KEY")
+
+    provider_name = profile.provider.replace("huggingface", "Hugging Face").title()
+    raise AIProviderError(
+        f"{provider_name} requires a personal API key configured in Settings."
     )
 
 
@@ -646,17 +734,7 @@ async def generate_completion(
         raise ValueError("Prompt cannot be empty.")
 
     profile = _resolve_profile(model_id)
-    personal_choice = (
-        get_user_ai_choice()
-        if model_id is None
-        else None
-    )
-
-    selected_key = (
-        personal_choice.api_key
-        if personal_choice is not None
-        else None
-    )
+    selected_key = _resolve_request_api_key(profile)
     output_limit = _resolve_max_output_tokens(profile, max_output_tokens)
     effort = _resolve_reasoning_effort(profile, reasoning_effort)
 
@@ -685,6 +763,17 @@ async def generate_completion(
                 api_key=selected_key,
             )
             generated_text = _extract_chat_completion_text(response, "NVIDIA")
+
+        elif profile.provider == "anthropic":
+            response = await _request_anthropic(
+                profile=profile,
+                instructions=instructions,
+                prompt=prompt,
+                max_output_tokens=output_limit,
+                reasoning_effort=effort,
+                api_key=selected_key,
+            )
+            generated_text = _extract_anthropic_text(response)
 
         elif profile.provider == "huggingface":
             response = await _request_huggingface(

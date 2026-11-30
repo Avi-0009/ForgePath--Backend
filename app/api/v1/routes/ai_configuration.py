@@ -14,7 +14,7 @@ from app.models.user_ai_configuration import UserAIConfiguration
 from app.services.user_ai_configuration import credential_cipher, load_user_ai_choice
 
 router = APIRouter(prefix="/ai/configuration", tags=["AI Configuration"])
-Provider = Literal["nvidia", "openai", "huggingface"]
+Provider = Literal["nvidia", "openai", "anthropic", "huggingface"]
 
 
 class ConfigurationUpdate(BaseModel):

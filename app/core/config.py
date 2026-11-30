@@ -15,19 +15,21 @@ class Settings(BaseSettings):
     trusted_hosts: str = "localhost,127.0.0.1,testserver,backend"
 
     # Workspace embedding configuration
-    embedding_provider: Literal["openai"] | None = None
+    # Accept the previous value so existing deployments can start. It never
+    # initializes OpenAI; the operator must explicitly switch to NVIDIA.
+    embedding_provider: Literal["nvidia", "openai"] | None = None
 
-    openai_api_key: SecretStr | None = None
+    nvidia_api_key: SecretStr | None = None
 
     # Encryption key for securely storing user-provided AI credentials.
     ai_credentials_encryption_key: SecretStr | None = None
 
-    embedding_model: str = "text-embedding-3-small"
+    embedding_model: str = "nvidia/nemotron-3.5-embed-1b"
 
     embedding_dimensions: int = Field(
-        default=1536,
+        default=2048,
         ge=1,
-        le=1536,
+        le=2048,
     )
 
     embedding_batch_size: int = Field(

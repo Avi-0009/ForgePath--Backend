@@ -11,7 +11,6 @@ email-validator==2.3.0
 httpx==0.28.1
 aiosqlite==0.22.1
 chromadb==1.5.9
-openai==2.54.0
 langgraph==1.2.20
 langgraph-checkpoint-postgres==3.2.0
 psycopg[binary,pool]==3.3.8

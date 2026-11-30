@@ -18,7 +18,7 @@ Built with FastAPI, SQLAlchemy, PostgreSQL, Alembic, SQLite, Chroma, and LangGra
 - Explicitly confirmed browser-local patch application with full-snapshot and file-hash validation.
 - Detection of approved patches when their exact proposed content appears in a later upload.
 - Legacy administrator-mapped local workspace APIs for planning, patching, rollback, and tests.
-- Encrypted per-user NVIDIA, OpenAI, and Hugging Face credentials.
+- Platform-managed NVIDIA Nemotron plus encrypted per-user NVIDIA, OpenAI, Anthropic, and Hugging Face credentials.
 
 AI-backed operations may incur provider charges and should be initiated deliberately.
 
@@ -192,10 +192,10 @@ that depends on a new schema revision.
 | `PASSWORD_RESET_SECRET_KEY` | Yes | Independent password-reset signing secret; minimum 32 characters. |
 | `PROJECT_SNAPSHOT_DIRECTORY` | For uploads | Absolute private directory for immutable snapshots. |
 | `AI_CREDENTIALS_ENCRYPTION_KEY` | For personal providers | Fernet key used to encrypt user API keys. |
-| `EMBEDDING_PROVIDER` | No | Set to `openai` to enable semantic indexing. |
-| `OPENAI_API_KEY` | With OpenAI embeddings | Platform embedding credential. |
-| `EMBEDDING_MODEL` | No | Defaults to `text-embedding-3-small`. |
-| `EMBEDDING_DIMENSIONS` | No | Vector dimensions, up to `1536`. |
+| `NVIDIA_API_KEY` | For platform AI | One server-only credential for Nemotron 3 Ultra completions and NVIDIA semantic embeddings. |
+| `EMBEDDING_PROVIDER` | No | Set to `nvidia` to enable semantic indexing. The old `openai` value starts with indexing disabled until changed. |
+| `EMBEDDING_MODEL` | No | Defaults to `nvidia/nemotron-3.5-embed-1b`. |
+| `EMBEDDING_DIMENSIONS` | No | Defaults to `2048`; NVIDIA supports `128–2048`. |
 | `EMBEDDING_BATCH_SIZE` | No | Embedding batch size, `1–128`. |
 | `FORGEPATH_CONVERSATION_DB` | No | Absolute SQLite path for project conversations. |
 | `FORGEPATH_INVESTIGATION_REQUIRE_BYOK` | No | Require a saved personal provider before persistent investigation calls; defaults to `false`. |
@@ -468,7 +468,7 @@ Confirm `PROJECT_SNAPSHOT_DIRECTORY` is absolute, writable by the service accoun
 
 ### Semantic indexing returns 503
 
-Indexing is optional. Configure `EMBEDDING_PROVIDER=openai` and the platform embedding key, then restart. Indexing may incur provider charges.
+Indexing is optional. Set `EMBEDDING_PROVIDER=nvidia`, `EMBEDDING_MODEL=nvidia/nemotron-3.5-embed-1b`, and `EMBEDDING_DIMENSIONS=2048`, and provide the server-only `NVIDIA_API_KEY`. Restart after changing these values. If the previous OpenAI model or dimensions remain explicitly configured, replace those values as well. Existing incompatible collections are preserved and require an explicitly confirmed re-index.
 
 ### Personal AI settings return 503
 
