@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.routes.health import router as health_router
 from app.api.v1.router import router as api_v1_router
 from app.core.config import settings
-from app.db.session import get_db
+from app.db.session import engine, get_db
 
 from app.services.embedding_service import EmbeddingService
 from app.services.nvidia_embedding_provider import NvidiaEmbeddingProvider
@@ -132,8 +132,15 @@ async def lifespan(app: FastAPI):
                 finally:
                     app.state.agent_runtime_manager = None
 
+                    try:
+                        await engine.dispose()
+                    except Exception:
+                        logger.exception(
+                            "Could not release the application database pool."
+                        )
+
         logger.info(
-            "Workspace and agent runtime resources released."
+            "Workspace, agent runtime and database resources released."
         )
 
 

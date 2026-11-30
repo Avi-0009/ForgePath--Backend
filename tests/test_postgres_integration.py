@@ -371,6 +371,47 @@ async def test_personal_ai_provider_constraint_includes_anthropic(migrated_datab
 
 
 @pytest.mark.anyio
+async def test_anthropic_byok_configuration_persists(migrated_database):
+    """The migrated schema accepts an owner-scoped Anthropic configuration."""
+
+    engine = create_async_engine(migrated_database)
+    values = _user_values(prefix="anthropic")
+    try:
+        async with engine.begin() as connection:
+            await _insert_user(connection, values)
+            await connection.execute(text("""
+                INSERT INTO user_ai_configurations
+                    (user_id, provider, model_identifier, encrypted_api_key)
+                VALUES
+                    (:user_id, 'anthropic', :model_identifier, :ciphertext)
+            """), {
+                "user_id": values["id"],
+                "model_identifier": "claude-sonnet-4-5",
+                "ciphertext": "opaque-test-ciphertext",
+            })
+
+        async with engine.connect() as connection:
+            record = (await connection.execute(text("""
+                SELECT provider, model_identifier, encrypted_api_key
+                FROM user_ai_configurations
+                WHERE user_id = :user_id
+            """), {"user_id": values["id"]})).mappings().one()
+
+        assert dict(record) == {
+            "provider": "anthropic",
+            "model_identifier": "claude-sonnet-4-5",
+            "encrypted_api_key": "opaque-test-ciphertext",
+        }
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM users WHERE id = :id"),
+                {"id": values["id"]},
+            )
+        await engine.dispose()
+
+
+@pytest.mark.anyio
 async def test_postgres_auth_rate_limit_schema_is_hardened(migrated_database):
     """The shared throttle must retain its pruning index and positive counter."""
     engine = create_async_engine(migrated_database)
