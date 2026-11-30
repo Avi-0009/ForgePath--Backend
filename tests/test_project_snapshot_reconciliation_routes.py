@@ -128,3 +128,28 @@ def test_upload_rejects_changed_expected_base_snapshot(monkeypatch):
 
     assert exception.value.status_code == 409
     assert db.commits == 0
+
+@pytest.mark.parametrize("already_present", [False, True])
+def test_recovery_requires_missing_snapshot(monkeypatch, already_present):
+    user_id, project_id, snapshot_id = (uuid4() for _ in range(3))
+    project = SimpleNamespace(id=project_id, status="ready")
+    db = Database(project, [])
+    manifest = SimpleNamespace(snapshot_id=snapshot_id, file_count=1, total_bytes=8, sha256="digest")
+    body = json.dumps({"files": [{"relative_path": "main.py", "content": "print(1)"}]}).encode()
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: manifest if already_present else None)
+    stored = []
+    def store(*_):
+        stored.append(True)
+        return manifest
+    monkeypatch.setattr(routes, "store_snapshot", store)
+    monkeypatch.setattr(routes, "list_project_snapshot_ids", lambda *_: {snapshot_id})
+    def upload():
+        return asyncio.run(routes.upload_project_snapshot(project_id, Request(body, "missing"), SimpleNamespace(id=user_id), db))
+    if already_present:
+        with pytest.raises(HTTPException) as exc:
+            upload()
+        assert exc.value.status_code == 409
+        assert not stored and db.commits == 0
+    else:
+        assert upload()["snapshot_id"] == str(snapshot_id)
+        assert stored == [True] and db.commits == 1

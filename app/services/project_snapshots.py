@@ -352,9 +352,16 @@ def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) ->
 def read_snapshot_manifest(user_id: UUID, project_id: UUID) -> SnapshotManifest | None:
     project_directory = _project_directory(user_id, project_id)
     pointer = project_directory / "CURRENT"
-    if not pointer.is_file():
+    for directory in (project_directory.parent, project_directory):
+        if directory.is_symlink() or (getattr(directory, "is_junction", None) and directory.is_junction()):
+            raise SnapshotValidationError("Snapshot directory is invalid")
+        if directory.exists() and not directory.is_dir():
+            raise SnapshotValidationError("Snapshot directory is invalid")
+    if pointer.is_symlink() or (getattr(pointer, "is_junction", None) and pointer.is_junction()):
+        raise SnapshotValidationError("Snapshot pointer is invalid")
+    if not pointer.exists():
         return None
-    if pointer.is_symlink():
+    if not pointer.is_file():
         raise SnapshotValidationError("Snapshot pointer is invalid")
     snapshot_id = UUID(pointer.read_text(encoding="ascii").strip())
     snapshot_directory = project_directory / str(snapshot_id)

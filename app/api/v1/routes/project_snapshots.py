@@ -72,7 +72,13 @@ async def upload_project_snapshot(
             expected_snapshot = request.headers.get(
                 "x-forgepath-expected-snapshot-id"
             )
-            if expected_snapshot:
+            if expected_snapshot == "missing":
+                current = await asyncio.to_thread(
+                    read_snapshot_manifest, user.id, project_id,
+                )
+                if current is not None:
+                    raise HTTPException(409, "A snapshot already exists. Refresh the project before restoring.")
+            elif expected_snapshot:
                 try:
                     expected_snapshot_id = UUID(expected_snapshot)
                 except ValueError:

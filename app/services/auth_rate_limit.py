@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, Request
-from sqlalchemy import case, delete, or_
+from sqlalchemy import case, delete
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -84,10 +84,7 @@ async def consume_rate_limit(
     current_time = now or datetime.now(timezone.utc)
     key = _subject_hash(policy, subject)
     window = timedelta(seconds=policy.window_seconds)
-    expired = or_(
-        AuthRateLimit.window_started_at <= current_time - window,
-        AuthRateLimit.window_started_at > current_time,
-    )
+    expired = AuthRateLimit.window_started_at <= current_time - window
     dialect = db.get_bind().dialect.name
     if dialect == "postgresql":
         statement = postgresql_insert(AuthRateLimit)
@@ -125,7 +122,7 @@ async def consume_rate_limit(
     await db.commit()
 
     started = _as_utc(row.window_started_at)
-    elapsed = current_time - started
+    elapsed = max(timedelta(0), current_time - started)
     if row.attempts <= policy.limit:
         return None
     return max(1, int((window - elapsed).total_seconds()) + 1)

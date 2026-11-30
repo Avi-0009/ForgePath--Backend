@@ -99,3 +99,37 @@ def test_public_auth_routes_install_shared_rate_limit_dependencies():
     for path, dependency in expected.items():
         calls = {item.call for item in routes[path].dependant.dependencies}
         assert dependency in calls
+
+
+def test_out_of_order_requests_cannot_reset_counter():
+    async def check():
+        engine, sessions = await _database()
+        policy = RateLimitPolicy("test_out_of_order", 1, 60)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        try:
+            async with sessions() as db:
+                assert await consume_rate_limit(
+                    db, policy, "same-account", now=now
+                ) is None
+
+            async with sessions() as db:
+                result = await consume_rate_limit(
+                    db,
+                    policy,
+                    "same-account",
+                    now=now - timedelta(seconds=1),
+                )
+
+                assert result == 61
+
+                row = (
+                    await db.execute(select(AuthRateLimit))
+                ).scalar_one()
+
+                assert row.attempts == 2
+
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())

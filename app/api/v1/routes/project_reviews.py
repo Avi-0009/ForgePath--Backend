@@ -48,7 +48,7 @@ async def start_project_review(
     """Queue one bounded review per user, reusing same-snapshot results."""
     # Serialize concurrent requests from the same user across projects.
     await db.execute(select(User).where(User.id == user.id).with_for_update())
-    result = await db.execute(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    result = await db.execute(select(Project).where(Project.id == project_id, Project.user_id == user.id).with_for_update())
     project = result.scalar_one_or_none()
     if project is None or project.status != "ready":
         raise HTTPException(404, "Ready project not found")

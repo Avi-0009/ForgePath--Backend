@@ -144,3 +144,15 @@ def test_manifest_rejects_wrong_metadata_types_safely(tmp_path, monkeypatch):
         read_snapshot_manifest(owner, project)
     with pytest.raises(SnapshotValidationError, match="manifest is invalid"):
         read_snapshot_sources(owner, project, saved.snapshot_id)
+
+def test_current_pointer_directory_is_not_a_missing_snapshot(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from app.core.config import settings
+    from app.services.project_snapshots import SnapshotValidationError, read_snapshot_manifest
+    owner, project = uuid4(), uuid4()
+    root = tmp_path / "snapshots"
+    monkeypatch.setattr(settings, "project_snapshot_directory", str(root))
+    pointer = root / str(owner) / str(project) / "CURRENT"
+    pointer.mkdir(parents=True)
+    with pytest.raises(SnapshotValidationError):
+        read_snapshot_manifest(owner, project)
