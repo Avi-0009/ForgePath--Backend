@@ -1,3 +1,4 @@
+
 FROM python:3.13-slim-bookworm
 
 ARG APP_UID=10001
@@ -8,14 +9,21 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
 
-RUN python -m pip install \
-    --no-cache-dir \
-    --index-url https://pypi.org/simple \
-    --timeout 120 \
-    --retries 10 \
-    -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip==26.3 \
+    && python -m pip install \
+        --no-cache-dir \
+        --index-url https://pypi.org/simple \
+        --timeout 120 \
+        --retries 10 \
+        -r requirements.txt \
+    && python -m pip check \
+    && python -m pip uninstall -y pip
 
 RUN groupadd --system --gid "${APP_GID}" forgepath \
     && useradd --system --uid "${APP_UID}" --gid forgepath \
