@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 import hashlib
 import json
@@ -385,6 +386,8 @@ async def _generate_task_plan_from_ingestion(
     except AIProviderError:
         raise
 
+    except PlatformQuotaError:
+        raise
     except Exception as exc:
         raise TaskPlanningError(
             "The task-planning request failed."

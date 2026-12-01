@@ -4,6 +4,7 @@ Task decisions never start work automatically. The explicit planning endpoint
 may call the configured AI provider, but it cannot run code or apply patches.
 """
 
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 import difflib
 import hashlib
@@ -456,6 +457,9 @@ async def create_project_review_task_plan(
             db, task.id, user.id, planning_token, "AI provider failed during planning.",
         )
         raise HTTPException(502, "AI provider failed during planning") from exc
+    except PlatformQuotaError as exc:
+        await _finish_planning_failure(db, task.id, user.id, planning_token, exc.detail)
+        raise
     except TaskPlanningError as exc:
         await _finish_planning_failure(
             db, task.id, user.id, planning_token,
@@ -675,6 +679,9 @@ async def create_project_review_task_patch(
             db, task.id, user.id, patch_token, "AI provider failed during patch generation.",
         )
         raise HTTPException(502, "AI provider failed during patch generation") from exc
+    except PlatformQuotaError as exc:
+        await _finish_patch_failure(db, task.id, user.id, patch_token, exc.detail)
+        raise
     except CodePatchError as exc:
         await _finish_patch_failure(
             db, task.id, user.id, patch_token,

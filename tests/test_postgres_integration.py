@@ -89,6 +89,58 @@ def _user_values(*, prefix: str = "test") -> dict:
     }
 
 
+@pytest.mark.anyio
+async def test_platform_quota_contention_and_rollover(migrated_database, monkeypatch):
+    import asyncio
+    from app.core.ai_usage_context import ai_usage_context
+    from app.core.config import CompletionQuota, RequestQuota
+    from app.services import platform_quota as quota
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine)
+    monkeypatch.setattr(quota, "SessionLocal", sessions)
+    common = dict(window_seconds=60, user_requests=1, global_requests=2)
+    monkeypatch.setattr(quota.settings, "platform_completion_quota", CompletionQuota(**common))
+    monkeypatch.setattr(quota.settings, "platform_embedding_quota", RequestQuota(**common))
+    first, second, third = uuid4(), uuid4(), uuid4()
+
+    async def admit(owner, kind="completion"):
+        with ai_usage_context(user_id=owner):
+            return await quota.reserve(kind)
+
+    try:
+        results = await asyncio.gather(*(admit(first) for _ in range(8)), return_exceptions=True)
+        denied = [r for r in results if isinstance(r, quota.PlatformQuotaError)]
+        assert len(denied) == 7 and all(r.status_code == 429 for r in denied)
+        assert all(int(r.headers["Retry-After"]) > 0 for r in denied)
+        results = await asyncio.gather(admit(second), admit(third), return_exceptions=True)
+        assert sum(isinstance(r, quota.PlatformQuotaError) and r.status_code == 429 for r in results) == 1
+        await admit(first, "embedding")
+        async with sessions.begin() as db:
+            await db.execute(text("UPDATE platform_ai_attempts SET admitted_at=now()-interval '2 minutes' WHERE owner_id=:owner"), {"owner": first})
+        await admit(first)
+        budget = CompletionQuota(window_seconds=60, user_requests=10, global_requests=20,
+                                 user_output_tokens=8, global_output_tokens=10)
+        monkeypatch.setattr(quota.settings, "platform_completion_quota", budget)
+        with ai_usage_context(user_id=first):
+            attempt = await quota.reserve("completion", 8)
+            with pytest.raises(quota.PlatformQuotaError):
+                await quota.reserve("completion", 1)
+            await quota.reconcile(attempt, 8, 2)
+            await quota.reconcile(attempt, 8, 0)
+            await quota.reserve("completion", 6)
+            with pytest.raises(quota.PlatformQuotaError):
+                await quota.reserve("completion", 1)
+        with ai_usage_context(user_id=second):
+            with pytest.raises(quota.PlatformQuotaError):
+                await quota.reserve("completion", 3)
+    finally:
+        async with sessions.begin() as db:
+            await db.execute(text("DELETE FROM platform_ai_attempts WHERE owner_id IN (:a,:b,:c)"),
+                             dict(a=first, b=second, c=third))
+        await engine.dispose()
+
+
 async def _insert_user(connection, values: dict) -> None:
     """Insert a temporary integration-test user."""
 
@@ -347,7 +399,7 @@ async def test_alembic_version_exists(migrated_database):
 
             revisions = result.scalars().all()
 
-            assert revisions == ["d91f4a7c2e10"]
+            assert revisions == ["a104d0c192e7"]
 
     finally:
         await engine.dispose()

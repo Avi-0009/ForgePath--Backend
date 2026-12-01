@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import json
 import re
 
@@ -238,6 +239,8 @@ async def analyze_test_failure(
     except TestFailureAnalysisError:
         raise
 
+    except PlatformQuotaError:
+        raise
     except Exception as exc:
         raise TestFailureAnalysisError(
             "Could not validate the AI-generated failure analysis."

@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import logging
 from typing import Annotated
 
@@ -67,6 +68,8 @@ async def create_code_review(
             detail=str(exc),
         ) from exc
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected code review failure.")
         raise HTTPException(
@@ -206,6 +209,8 @@ async def review_local_file(
                     "No verified related workspace context was found."
                 )
 
+        except PlatformQuotaError:
+            raise
         except Exception:
             # RAG is an optional enhancement. A retrieval failure
             # must not prevent ordinary code review.
@@ -239,6 +244,8 @@ async def review_local_file(
             detail=str(exc),
         ) from exc
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected local-file review failure.")
         raise HTTPException(

@@ -737,6 +737,10 @@ async def generate_completion(
     selected_key = _resolve_request_api_key(profile)
     output_limit = _resolve_max_output_tokens(profile, max_output_tokens)
     effort = _resolve_reasoning_effort(profile, reasoning_effort)
+    from app.services import platform_quota
+    admission = None
+    if get_user_ai_choice() is None:
+        admission = await platform_quota.reserve("completion", output_limit)
 
     started_at = time.perf_counter()
     response: dict | None = None
@@ -823,6 +827,8 @@ async def generate_completion(
         request_id = None
 
     usage = _normalize_usage(response)
+    if admission is not None:
+        await platform_quota.reconcile(admission, output_limit, usage.output_tokens)
     finish_reason = _extract_finish_reason(response, profile.provider)
 
     await _record_completion_usage_best_effort(

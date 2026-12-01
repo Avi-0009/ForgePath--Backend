@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import logging
 import asyncio
 from typing import Annotated
@@ -319,7 +320,7 @@ async def start_agent_workflow(
             snapshot.values,
         )
 
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Could not start agent workflow %s.",
             thread_id,
@@ -344,6 +345,8 @@ async def start_agent_workflow(
                     thread_id,
                 )
 
+        if isinstance(exc, PlatformQuotaError):
+            raise
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Could not start the agent workflow.",

@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 import json
 import logging
@@ -154,6 +155,8 @@ async def create_plan_node(
             str(exc),
         )
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected error while creating agent plan.")
 
@@ -429,6 +432,8 @@ async def generate_patch_node(
             str(exc),
         )
 
+    except PlatformQuotaError:
+        raise
     except Exception as exc:
         logger.exception("Unexpected agent patch-generation failure.")
 
@@ -527,6 +532,8 @@ async def analyze_test_failure_node(
             "error_message": str(exc),
         }
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected test failure analysis error.")
 
@@ -713,6 +720,8 @@ async def generate_repair_patch_node(
             "error_message": str(exc),
         }
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected corrective patch generation error.")
 

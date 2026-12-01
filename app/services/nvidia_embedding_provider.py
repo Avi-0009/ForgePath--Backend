@@ -140,7 +140,9 @@ class NvidiaEmbeddingProvider:
 
     async def _request(self, payload: dict) -> httpx.Response:
         delay_spent = 0.0
+        from app.services import platform_quota
         for attempt in range(self._max_retries + 1):
+            await platform_quota.reserve("embedding")
             response = None
             try:
                 response = await self._client.post(

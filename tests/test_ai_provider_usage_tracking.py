@@ -1,4 +1,7 @@
 import asyncio
+import pytest
+
+pytestmark = pytest.mark.usefixtures("mock_platform_admission")
 
 from app.core import ai_provider
 from app.core.ai_provider import AIProviderError

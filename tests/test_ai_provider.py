@@ -3,6 +3,8 @@ import asyncio
 import httpx
 import pytest
 
+pytestmark = pytest.mark.usefixtures("mock_platform_admission")
+
 from app.core import ai_provider
 from app.core.ai_provider import (
     AICompletionResult,
@@ -459,7 +461,7 @@ def test_generate_completion_uses_nvidia_adapter(monkeypatch):
     assert captured["payload"]["messages"][0]["role"] == "system"
 
 
-def test_personal_nvidia_never_substitutes_platform_key(monkeypatch):
+def test_personal_nvidia_never_substitutes_platform_key(monkeypatch, mock_platform_admission):
     captured = {}
 
     async def no_database_usage(**_kwargs):
@@ -487,6 +489,7 @@ def test_personal_nvidia_never_substitutes_platform_key(monkeypatch):
         ))
 
     assert result.text == "personal NVIDIA"
+    mock_platform_admission.assert_not_awaited()
     assert captured["api_key"] == "personal-nvidia-key"
     assert captured["payload"]["model"] == "nvidia/personal-model"
 

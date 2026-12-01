@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import logging
 from typing import Annotated
 
@@ -115,6 +116,8 @@ async def create_task_plan(
             detail="Could not generate a valid implementation plan.",
         ) from exc
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception(
             "Unexpected task-planning failure."

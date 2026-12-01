@@ -7,6 +7,7 @@ discard queued reviews.
 
 from __future__ import annotations
 
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 import logging
 
@@ -312,6 +313,11 @@ async def run_initial_review(
 
     except ReviewLeaseLost:
         return
+    except PlatformQuotaError as exc:
+        try:
+            await _update_review(review_id, lease_token, status="failed", error_message=exc.detail)
+        except ReviewLeaseLost:
+            pass
     except asyncio.CancelledError:
         try:
             await _update_review(review_id, lease_token, status="interrupted", error_message=INTERRUPTED_MESSAGE)

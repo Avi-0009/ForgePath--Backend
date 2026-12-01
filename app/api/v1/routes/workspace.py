@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 import logging
 
@@ -279,6 +280,8 @@ async def index_workspace(
             detail="Could not index the workspace.",
         ) from None
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected workspace indexing failure")
 
@@ -375,6 +378,8 @@ async def search_workspace(
             detail="Could not search the workspace.",
         ) from None
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected workspace search failure")
 

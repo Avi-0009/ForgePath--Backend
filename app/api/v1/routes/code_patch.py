@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import logging
 from typing import Annotated
 
@@ -100,6 +101,11 @@ async def create_code_patch(
             )
 
             # Retrieve verified related workspace code.
+            if source.sha256 != payload.expected_sha256:
+                raise StaleSourceFileError(
+                    "The source file has changed since it was reviewed. "
+                    "Review the latest version before generating a patch."
+                )
             try:
                 context_builder = WorkspaceReviewContextBuilder(
                     indexing_service=indexing_service,
@@ -124,6 +130,8 @@ async def create_code_patch(
                         workspace_context.total_chars,
                     )
 
+            except PlatformQuotaError:
+                raise
             except Exception:
                 # Retrieval is optional. Patch generation can continue
                 # using the selected source and saved project instructions.
@@ -203,6 +211,8 @@ async def create_code_patch(
             detail=str(exc),
         ) from exc
 
+    except PlatformQuotaError:
+        raise
     except Exception:
         logger.exception("Unexpected patch-generation failure.")
         raise HTTPException(

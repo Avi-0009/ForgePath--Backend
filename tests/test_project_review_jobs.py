@@ -141,6 +141,25 @@ def test_graceful_cancellation_marks_interrupted_and_does_not_retry(monkeypatch)
     assert writes.await_args_list[-1].kwargs["status"] == "interrupted"
 
 
+def test_worker_quota_denial_uses_claimed_owner_and_stops(monkeypatch):
+    from app.core.ai_usage_context import get_ai_usage_context
+    from app.services.platform_quota import PlatformQuotaError
+
+    writes = AsyncMock(return_value=True)
+    completion = setup_worker(monkeypatch, writes)
+    arguments = tuple(uuid4() for _ in range(5))
+
+    async def denied(**kwargs):
+        assert get_ai_usage_context().user_id == arguments[1]
+        raise PlatformQuotaError(429, "ForgePath AI quota exhausted. Retry later.")
+
+    completion.side_effect = denied
+    run_worker(arguments)
+    completion.assert_awaited_once()
+    final = writes.await_args_list[-1].kwargs
+    assert final["status"] == "failed" and "quota exhausted" in final["error_message"]
+
+
 @pytest.mark.parametrize("previous_status,queued", [("interrupted", True), ("running", False), ("completed", False)])
 def test_explicit_start_recovers_before_reuse_and_queues_only_retry(monkeypatch, previous_status, queued):
     from app.api.v1.routes import project_reviews as routes

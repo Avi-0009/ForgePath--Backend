@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.services import code_review as review_service
 from app.services import code_patch as patch_service
 from app.api.v1.routes import code_review as review_routes
+from app.api.v1.routes import code_patch as patch_routes
 
 
 REVIEW_URL = "/api/v1/code-review/file"
@@ -23,6 +24,11 @@ ROLLBACK_URL = "/api/v1/code-patch/rollback"
 
 ORIGINAL_CODE = "def add(a, b):\n    return a - b\n"
 PROPOSED_CODE = "def add(a, b):\n    return a + b\n"
+
+
+@pytest.fixture(autouse=True)
+def disable_external_embeddings(monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", None)
 
 
 @pytest.fixture
@@ -388,6 +394,9 @@ def test_patch_generation_rejects_stale_review_hash(
         str(workspace_root),
     )
 
+    monkeypatch.setattr(app.state, "workspace_indexing_service", object())
+    build_context = AsyncMock(side_effect=AssertionError("Unexpected semantic retrieval"))
+    monkeypatch.setattr(patch_routes.WorkspaceReviewContextBuilder, "build", build_context)
     response = authenticated_client.post(
         PATCH_URL,
         headers={"Authorization": "Bearer test-token"},
@@ -403,6 +412,7 @@ def test_patch_generation_rejects_stale_review_hash(
     )
 
     assert response.status_code == 409
+    build_context.assert_not_awaited()
     assert source_file.read_text(encoding="utf-8") == ORIGINAL_CODE
 
     backup_directory = (

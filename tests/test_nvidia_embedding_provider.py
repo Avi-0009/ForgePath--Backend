@@ -3,6 +3,8 @@ import asyncio
 import httpx
 import pytest
 
+pytestmark = pytest.mark.usefixtures("mock_platform_admission")
+
 from app.services import ai_usage_tracking
 from app.services.embedding_service import (
     EmbeddingAuthorizationError,

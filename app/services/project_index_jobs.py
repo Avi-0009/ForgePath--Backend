@@ -6,6 +6,7 @@ another explicit, owner-authenticated confirmation (which may incur charges).
 
 from __future__ import annotations
 
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 import json
 import logging
@@ -156,6 +157,8 @@ class ProjectIndexJobManager:
         except asyncio.CancelledError:
             self._update(job, status="interrupted", message="Indexing was interrupted. Confirm to retry.")
             raise
+        except PlatformQuotaError as exc:
+            self._update(job, status="failed", message=exc.detail)
         except EmbeddingAuthorizationError:
             self._update(
                 job, status="failed",

@@ -1,3 +1,4 @@
+from app.services.platform_quota import PlatformQuotaError
 import json
 from typing import Any
 
@@ -239,6 +240,8 @@ Use the exact source code's line numbers, starting at line 1.
             )
     except AIProviderError:
         # Preserve the provider's sanitized error for the caller.
+        raise
+    except PlatformQuotaError:
         raise
     except Exception as exc:
         raise CodeReviewError(

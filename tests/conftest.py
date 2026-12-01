@@ -13,6 +13,18 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 from app.api import dependencies
 
 
+@pytest.fixture
+def mock_platform_admission(monkeypatch):
+    """Provider contract tests exercise mocked transports without PostgreSQL."""
+    from unittest.mock import AsyncMock
+    from app.services import platform_quota
+
+    admission = AsyncMock()
+    monkeypatch.setattr(platform_quota, "reserve", admission)
+    monkeypatch.setattr(platform_quota, "reconcile", AsyncMock())
+    return admission
+
+
 @pytest.fixture(autouse=True)
 def support_legacy_database_mocks(monkeypatch):
     """

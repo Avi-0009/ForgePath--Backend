@@ -6,6 +6,7 @@ history only: new evidence must be reverified against current selected excerpts.
 """
 from __future__ import annotations
 
+from app.services.platform_quota import PlatformQuotaError
 import asyncio
 from typing import Annotated
 from uuid import UUID
@@ -225,6 +226,8 @@ async def conversations_message(
                         semantic_hits = await _verified_semantic_hits(
                             request, user, project_id, manifest, sources, query,
                         )
+            except PlatformQuotaError:
+                raise
             except HTTPException as exc:
                 if exc.status_code not in (409, 502, 503):
                     raise

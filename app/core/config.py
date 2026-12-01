@@ -1,11 +1,25 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import SecretStr, field_validator, Field, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, PositiveInt, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+class RequestQuota(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    user_requests: PositiveInt
+    global_requests: PositiveInt
+    window_seconds: int = Field(gt=0, le=2147483647)
+
+
+class CompletionQuota(RequestQuota):
+    user_output_tokens: PositiveInt | None = None
+    global_output_tokens: PositiveInt | None = None
+
+
 class Settings(BaseSettings):
+    platform_completion_quota: CompletionQuota | None = None
+    platform_embedding_quota: RequestQuota | None = None
     database_url: str
 
     jwt_secret_key: SecretStr
