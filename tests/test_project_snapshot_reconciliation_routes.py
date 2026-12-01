@@ -1,15 +1,22 @@
-"""Uploading a snapshot reconciles exact approved patch proposals."""
+"""Route regressions using real temporary immutable snapshots and simulated DB decisions.
 
+The fake DB models definite and ambiguous commits. Real PostgreSQL transaction
+and deployment testing remains a separate required check.
+"""
 import asyncio
+import copy
 import hashlib
 import json
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import project_snapshots as routes
+from app.core.config import settings
+from app.services import project_snapshots as storage
+from app.services.snapshot_publication import read_pending, read_pointer
 
 
 class Result:
@@ -17,6 +24,9 @@ class Result:
         self.value = value
 
     def scalar_one_or_none(self):
+        return self.value
+
+    def one_or_none(self):
         return self.value
 
     def scalars(self):
@@ -27,129 +37,238 @@ class Result:
 
 
 class Database:
-    def __init__(self, project, tasks):
-        self.results = iter((project, tasks))
+    def __init__(self, project, tasks, failure=None):
+        self.project = project
+        self.tasks = tasks
+        self.saved_project = copy.deepcopy(project)
+        self.saved_tasks = copy.deepcopy(tasks)
+        self.failure = failure
         self.commits = 0
+        self.rollbacks = 0
+        self.locked = False
+        self.exists = True
+        self.before_commit = None
 
-    async def execute(self, _query):
-        return Result(next(self.results))
+    async def execute(self, query):
+        if query._for_update_arg is not None:
+            self.locked = True
+        sql = str(query)
+        if "FROM project_review_tasks" in sql:
+            return Result(self.tasks)
+        if not self.exists:
+            return Result(None)
+        if sql.startswith("SELECT projects.snapshot_publication_id "):
+            return Result((self.saved_project.snapshot_publication_id,))
+        return Result(self.project)
+
+    async def rollback(self):
+        self.rollbacks += 1
+        self.locked = False
+        self.project.__dict__.update(copy.deepcopy(self.saved_project.__dict__))
+        for task, saved in zip(self.tasks, self.saved_tasks):
+            task.__dict__.update(copy.deepcopy(saved.__dict__))
 
     async def commit(self):
+        assert self.locked
+        if self.before_commit:
+            self.before_commit()
+        if self.failure == "rollback":
+            raise OSError("definite commit failure")
+        self.saved_project = copy.deepcopy(self.project)
+        self.saved_tasks = copy.deepcopy(self.tasks)
         self.commits += 1
+        self.locked = False
+        if self.failure == "ambiguous":
+            raise OSError("commit succeeded but response was lost")
 
 
 class Request:
-    def __init__(self, body: bytes, expected_snapshot_id=None):
+    def __init__(self, body, db, expected_snapshot_id=None, *, on_stream=None, service=None):
         self.headers = {"content-length": str(len(body))}
         if expected_snapshot_id is not None:
             self.headers["x-forgepath-expected-snapshot-id"] = str(expected_snapshot_id)
-        self.app = SimpleNamespace(state=SimpleNamespace(workspace_indexing_service=None))
+        self.app = SimpleNamespace(state=SimpleNamespace(workspace_indexing_service=service))
         self._body = body
+        self._db = db
+        self._on_stream = on_stream
+        self.streamed = False
 
     async def stream(self):
+        self.streamed = True
+        assert not self._db.locked, "Upload streamed while holding a row lock"
+        assert self._db.rollbacks > 0, "Initial read transaction was not released"
+        if self._on_stream:
+            self._on_stream()
         yield self._body
 
 
-def test_upload_marks_exact_approved_patch_as_applied(monkeypatch):
-    user_id, project_id, snapshot_id, task_id = (uuid4() for _ in range(4))
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "project_snapshot_directory", str(tmp_path / "sources"))
+    owner, project_id = uuid4(), uuid4()
+    project = SimpleNamespace(id=project_id, status="created", snapshot_publication_id=None)
     proposed = "def main():\n    return 'fixed'\n"
-    proposed_hash = hashlib.sha256(proposed.encode("utf-8")).hexdigest()
-    project = SimpleNamespace(id=project_id, status="ready")
     task = SimpleNamespace(
-        id=task_id,
-        path="app/main.py",
-        patch_status="approved",
-        patch={
-            "relative_path": "app/main.py",
-            "proposed_sha256": proposed_hash,
-        },
-        applied_snapshot_id=None,
-        applied_at=None,
+        id=uuid4(), path="app/main.py", patch_status="approved",
+        patch={"relative_path": "app/main.py", "proposed_sha256": hashlib.sha256(proposed.encode()).hexdigest()},
+        applied_snapshot_id=None, applied_at=None,
     )
     db = Database(project, [task])
-    manifest = SimpleNamespace(
-        snapshot_id=snapshot_id,
-        file_count=1,
-        total_bytes=len(proposed.encode("utf-8")),
-        sha256="snapshot-digest",
-    )
+    body = json.dumps({"files": [{"relative_path": "app/main.py", "content": proposed}]}).encode()
+    directory = tmp_path / "sources" / str(owner) / str(project_id)
+    return SimpleNamespace(owner=owner, project_id=project_id, directory=directory, db=db, task=task, body=body)
 
-    monkeypatch.setattr(routes, "store_snapshot", lambda *_: manifest)
-    monkeypatch.setattr(routes, "list_project_snapshot_ids", lambda *_: {snapshot_id})
 
-    body = json.dumps({
-        "files": [{"relative_path": "app/main.py", "content": proposed}],
-        "asset_paths": [],
-    }).encode("utf-8")
+def upload(s, expected=None, **kwargs):
+    request = Request(s.body, s.db, expected, **kwargs)
+    return asyncio.run(routes.upload_project_snapshot(s.project_id, request, SimpleNamespace(id=s.owner), s.db))
 
-    response = asyncio.run(
-        routes.upload_project_snapshot(
-            project_id,
-            Request(body),
-            SimpleNamespace(id=user_id),
-            db,
-        )
-    )
 
+def old_snapshot(s):
+    old = storage.store_snapshot(s.owner, s.project_id, storage.SourceSnapshot(files=[
+        {"relative_path": "app/main.py", "content": "print('old')\n"},
+    ]))
+    s.db.project.status = "ready"
+    s.db.saved_project.status = "ready"
+    return old
+
+
+def test_upload_marks_exact_approved_patch_as_applied(scenario):
+    s = scenario
+    response = upload(s)
+    snapshot_id = UUID(response["snapshot_id"])
     assert response["applied_patch_count"] == 1
-    assert response["applied_patch_task_ids"] == [str(task_id)]
-    assert task.patch_status == "applied"
-    assert task.applied_snapshot_id == snapshot_id
-    assert task.applied_at is not None
-    assert db.commits == 1
+    assert response["applied_patch_task_ids"] == [str(s.task.id)]
+    assert s.task.patch_status == "applied"
+    assert s.task.applied_snapshot_id == snapshot_id
+    assert s.task.applied_at is not None
+    assert s.db.commits == 1
+    assert s.db.saved_project.snapshot_publication_id == snapshot_id
+    assert storage.read_snapshot_manifest(s.owner, s.project_id).snapshot_id == snapshot_id
 
 
-def test_upload_rejects_changed_expected_base_snapshot(monkeypatch):
-    user_id, project_id, expected_snapshot_id = (uuid4() for _ in range(3))
-    project = SimpleNamespace(id=project_id, status="ready")
-    db = Database(project, [])
-    body = json.dumps({
-        "files": [{"relative_path": "app/main.py", "content": "print('changed')\n"}],
-        "asset_paths": [],
-    }).encode("utf-8")
-    monkeypatch.setattr(
-        routes,
-        "read_snapshot_manifest",
-        lambda *_: SimpleNamespace(snapshot_id=uuid4()),
-    )
-    monkeypatch.setattr(
-        routes,
-        "store_snapshot",
-        lambda *_: (_ for _ in ()).throw(AssertionError("stale upload must not be stored")),
-    )
+def test_upload_rejects_changed_expected_base_snapshot(scenario):
+    s = scenario
+    old = old_snapshot(s)
+    with pytest.raises(HTTPException) as exc:
+        upload(s, uuid4())
+    assert exc.value.status_code == 409
+    assert s.db.commits == 0
+    assert storage.read_snapshot_manifest(s.owner, s.project_id) == old
 
-    with pytest.raises(HTTPException) as exception:
-        asyncio.run(routes.upload_project_snapshot(
-            project_id,
-            Request(body, expected_snapshot_id),
-            SimpleNamespace(id=user_id),
-            db,
-        ))
-
-    assert exception.value.status_code == 409
-    assert db.commits == 0
 
 @pytest.mark.parametrize("already_present", [False, True])
-def test_recovery_requires_missing_snapshot(monkeypatch, already_present):
-    user_id, project_id, snapshot_id = (uuid4() for _ in range(3))
-    project = SimpleNamespace(id=project_id, status="ready")
-    db = Database(project, [])
-    manifest = SimpleNamespace(snapshot_id=snapshot_id, file_count=1, total_bytes=8, sha256="digest")
-    body = json.dumps({"files": [{"relative_path": "main.py", "content": "print(1)"}]}).encode()
-    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: manifest if already_present else None)
-    stored = []
-    def store(*_):
-        stored.append(True)
-        return manifest
-    monkeypatch.setattr(routes, "store_snapshot", store)
-    monkeypatch.setattr(routes, "list_project_snapshot_ids", lambda *_: {snapshot_id})
-    def upload():
-        return asyncio.run(routes.upload_project_snapshot(project_id, Request(body, "missing"), SimpleNamespace(id=user_id), db))
+def test_recovery_requires_missing_snapshot(scenario, already_present):
+    s = scenario
     if already_present:
+        old = old_snapshot(s)
         with pytest.raises(HTTPException) as exc:
-            upload()
+            upload(s, "missing")
         assert exc.value.status_code == 409
-        assert not stored and db.commits == 0
+        assert s.db.commits == 0
+        assert storage.read_snapshot_manifest(s.owner, s.project_id) == old
     else:
-        assert upload()["snapshot_id"] == str(snapshot_id)
-        assert stored == [True] and db.commits == 1
+        response = upload(s, "missing")
+        assert response["snapshot_id"] == str(storage.read_snapshot_manifest(s.owner, s.project_id).snapshot_id)
+        assert s.db.commits == 1
+
+
+@pytest.mark.parametrize("already_present", [False, True])
+def test_commit_failure_keeps_previous_pointer_and_patch_and_index(scenario, monkeypatch, already_present):
+    s = scenario
+    old = old_snapshot(s) if already_present else None
+    s.db.failure = "rollback"
+    def before_commit():
+        assert read_pointer(s.directory) == (old.snapshot_id if old else None)
+        assert read_pending(s.directory) is not None
+        with pytest.raises(OSError):
+            storage.read_snapshot_manifest(s.owner, s.project_id)
+    s.db.before_commit = before_commit
+    monkeypatch.setattr(routes, "remove_project_semantic_indexes", lambda *_a, **_k: pytest.fail("Cleanup before commit"))
+    with pytest.raises(HTTPException) as exc:
+        upload(s, old.snapshot_id if old else "missing", service=object())
+    assert exc.value.status_code == 503
+    assert read_pending(s.directory) is None
+    assert storage.read_snapshot_manifest(s.owner, s.project_id) == old
+    assert s.task.patch_status == "approved"
+    assert s.task.applied_snapshot_id is None
+    assert s.db.commits == 0
+
+
+def test_ambiguous_commit_is_resolved_using_database_not_exception(scenario):
+    s = scenario
+    old = old_snapshot(s)
+    s.db.failure = "ambiguous"
+    with pytest.raises(HTTPException) as exc:
+        upload(s, old.snapshot_id)
+    assert exc.value.status_code == 503
+    committed = s.db.saved_project.snapshot_publication_id
+    assert committed != old.snapshot_id
+    assert storage.read_snapshot_manifest(s.owner, s.project_id).snapshot_id == committed
+    assert s.task.applied_snapshot_id == committed
+    assert read_pending(s.directory) is None
+    assert storage.read_snapshot_sources(s.owner, s.project_id, old.snapshot_id) == [("app/main.py", "print('old')\n")]
+
+
+def test_identical_content_reuses_snapshot(scenario):
+    s = scenario
+    first = upload(s)
+    second = upload(s, first["snapshot_id"])
+    assert first["snapshot_id"] == second["snapshot_id"]
+    assert read_pending(s.directory) is None
+    assert len(storage.list_project_snapshot_ids(s.owner, s.project_id)) == 1
+
+
+def test_deleted_project_is_rejected_after_streaming(scenario):
+    s = scenario
+    with pytest.raises(HTTPException) as exc:
+        upload(s, on_stream=lambda: setattr(s.db, "exists", False))
+    assert exc.value.status_code == 404
+    assert s.db.commits == 0
+    assert not s.directory.exists()
+
+
+def test_cleanup_runs_only_after_publication(scenario, monkeypatch):
+    s = scenario
+    old = old_snapshot(s)
+    cleanup = []
+    def remove(_service, owner, project_id, *, keep_snapshot_id):
+        assert s.db.commits == 1
+        assert s.db.saved_project.snapshot_publication_id == keep_snapshot_id
+        assert read_pending(s.directory) is None
+        assert storage.read_snapshot_manifest(owner, project_id).snapshot_id == keep_snapshot_id
+        cleanup.append(keep_snapshot_id)
+    monkeypatch.setattr(routes, "remove_project_semantic_indexes", remove)
+    result = upload(s, old.snapshot_id, service=object())
+    assert cleanup == [UUID(result["snapshot_id"])]
+    assert not result["index_cleanup_pending"]
+
+
+def test_cancelled_disk_mutation_is_drained_before_return():
+    import threading
+    from app.services.snapshot_recovery import durable_io
+
+    async def run():
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        def write():
+            started.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test did not release worker")
+            finished.set()
+        task = asyncio.create_task(durable_io(write))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+    asyncio.run(run())

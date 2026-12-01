@@ -15,7 +15,10 @@ from app.db.session import engine, get_db
 
 from app.services.embedding_service import EmbeddingService
 from app.services.nvidia_embedding_provider import NvidiaEmbeddingProvider
-from app.services.vector_store import ChromaVectorStore, compatible_collection_name
+from app.services.vector_store import ChromaVectorStore, compatible_collection_name, get_vector_store_path
+from app.services.storage_ownership import api_storage_ownership
+from app.services.project_snapshots import _storage_root
+from app.services.snapshot_recovery import recover_snapshot_publications
 from app.services.workspace_indexing import (
     WorkspaceIndexingService,
     get_embedding_model_identifier,
@@ -29,6 +32,19 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # All API mutations (even deletion with embeddings disabled) must share
+    # one writer. Review and test workers do not run this API lifespan.
+    roots = [get_vector_store_path()]
+    if settings.project_snapshot_directory:
+        roots.append(_storage_root())
+    with api_storage_ownership(*roots):
+        await recover_snapshot_publications()
+        async with _application_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _application_lifespan(app: FastAPI):
     """
     Initialize and clean up application-level resources.
     """
@@ -99,6 +115,7 @@ async def lifespan(app: FastAPI):
             app.state.project_index_jobs = ProjectIndexJobManager(
                 app.state.workspace_indexing_service
             )
+            app.state.project_index_jobs.recover_interrupted()
 
             logger.info(
                 "Workspace semantic indexing initialized. "

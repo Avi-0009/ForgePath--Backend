@@ -934,3 +934,116 @@ async def test_postgres_transaction_rollback(migrated_database):
 
     finally:
         await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_snapshot_publication_transaction_and_upload_locks(migrated_database, monkeypatch, tmp_path):
+    """Real PostgreSQL, temporary source directory, and no external AI calls."""
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from uuid import UUID
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.api.v1.routes import project_snapshots as routes
+    from app.core.config import settings
+    from app.models.project import Project
+    from app.services.project_snapshots import read_snapshot_manifest
+    from app.services.snapshot_publication import read_pending
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    values = _user_values(prefix="snap")
+    owner = SimpleNamespace(id=values["id"])
+    project_id = uuid4()
+    root = tmp_path / "sources"
+    monkeypatch.setattr(settings, "project_snapshot_directory", str(root))
+    directory = root / str(owner.id) / str(project_id)
+
+    class Request:
+        def __init__(self, content, expected=None, started=None, release=None):
+            self.body = json.dumps({"files": [{"relative_path": "main.py", "content": content}]}).encode()
+            self.headers = {"content-length": str(len(self.body))}
+            if expected is not None:
+                self.headers["x-forgepath-expected-snapshot-id"] = str(expected)
+            self.app = SimpleNamespace(state=SimpleNamespace(workspace_indexing_service=None))
+            self.started, self.release = started, release
+
+        async def stream(self):
+            if self.started is not None:
+                self.started.set()
+                await self.release.wait()
+            yield self.body
+
+    class FailedCommit(AsyncSession):
+        async def commit(self):
+            await self.flush()
+            raise OSError("simulated failure before database commit")
+
+    class AmbiguousCommit(AsyncSession):
+        async def commit(self):
+            await super().commit()
+            raise OSError("simulated lost response after database commit")
+
+    async def upload(request, factory=sessions):
+        async with factory() as db:
+            return await routes.upload_project_snapshot(project_id, request, owner, db)
+
+    async def committed_id():
+        async with sessions() as db:
+            return (await db.execute(select(Project.snapshot_publication_id).where(Project.id == project_id))).scalar_one()
+
+    try:
+        async with engine.begin() as connection:
+            await _insert_user(connection, values)
+        async with sessions.begin() as db:
+            db.add(Project(id=project_id, user_id=owner.id, name="Snapshot publication test", status="created"))
+        first = await upload(Request("x = 1", "missing"))
+        first_id = UUID(first["snapshot_id"])
+        assert await committed_id() == first_id
+
+        failing = async_sessionmaker(engine, class_=FailedCommit, expire_on_commit=False)
+        with pytest.raises(HTTPException) as failure:
+            await upload(Request("x = 2", first_id), failing)
+        assert failure.value.status_code == 503
+        assert await committed_id() == first_id
+        assert read_snapshot_manifest(owner.id, project_id).snapshot_id == first_id
+        assert read_pending(directory) is None
+
+        ambiguous = async_sessionmaker(engine, class_=AmbiguousCommit, expire_on_commit=False)
+        with pytest.raises(HTTPException) as uncertain:
+            await upload(Request("x = 3", first_id), ambiguous)
+        assert uncertain.value.status_code == 503
+        second_id = await committed_id()
+        assert second_id != first_id
+        assert read_snapshot_manifest(owner.id, project_id).snapshot_id == second_id
+        assert read_pending(directory) is None
+
+        # A real NOWAIT row lock must be obtainable during a paused upload.
+        started, release = asyncio.Event(), asyncio.Event()
+        slow = asyncio.create_task(upload(Request("x = 4", second_id, started, release)))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            async with sessions.begin() as db:
+                await db.execute(select(Project.id).where(Project.id == project_id).with_for_update(nowait=True))
+        finally:
+            release.set()
+            third = await asyncio.wait_for(slow, timeout=10)
+        third_id = UUID(third["snapshot_id"])
+        assert await committed_id() == third_id
+
+        results = await asyncio.gather(
+            upload(Request("x = 5", third_id)), upload(Request("x = 6", third_id)),
+            return_exceptions=True,
+        )
+        successes = [r for r in results if isinstance(r, dict)]
+        conflicts = [r for r in results if isinstance(r, HTTPException) and r.status_code == 409]
+        assert len(successes) == 1 and len(conflicts) == 1
+        assert await committed_id() == UUID(successes[0]["snapshot_id"])
+        assert read_snapshot_manifest(owner.id, project_id).snapshot_id == await committed_id()
+        assert read_pending(directory) is None
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM users WHERE id=:owner"), {"owner": owner.id})
+        await engine.dispose()

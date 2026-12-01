@@ -64,6 +64,11 @@ class Project(Base):
         server_default=text("'created'"),
     )
 
+    # Last committed snapshot publication decision; legacy rows stay NULL.
+    snapshot_publication_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

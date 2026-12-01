@@ -18,6 +18,10 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
+from app.services.snapshot_publication import (
+    atomic_text, begin_publication, finish_publication, fsync_directory,
+    read_pending, require_no_pending, safe_project_directory,
+)
 from app.services.workspace import (
     EXCLUDED_DIRECTORIES,
     LANGUAGE_BY_EXTENSION,
@@ -309,9 +313,14 @@ def delete_project_snapshot_storage(user_id: UUID, project_id: UUID) -> None:
     shutil.rmtree(directory)
 
 
-def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) -> SnapshotManifest:
-    """Persist one immutable version and atomically select it for the project."""
-    files, manifest = _prepare(snapshot)
+def prepare_snapshot(snapshot: SourceSnapshot):
+    """Perform bounded payload validation before taking project write locks."""
+    return _prepare(snapshot)
+
+
+def stage_prepared_snapshot(user_id: UUID, project_id: UUID, prepared) -> SnapshotManifest:
+    """Durably stage immutable source without replacing the active pointer."""
+    files, manifest = prepared
     previous = read_snapshot_manifest(user_id, project_id)
     if (
         previous is not None and previous.sha256 == manifest.sha256 and
@@ -320,6 +329,7 @@ def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) ->
     ):
         return previous
     project_directory = _project_directory(user_id, project_id)
+    safe_project_directory(project_directory)
     project_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     version_directory = project_directory / str(manifest.snapshot_id)
     version_directory.mkdir(mode=0o700)
@@ -330,8 +340,11 @@ def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) ->
             with destination.open("xb") as destination_file:
                 os.chmod(destination, 0o600)
                 destination_file.write(data)
+                destination_file.flush()
+                os.fsync(destination_file.fileno())
         manifest_path = version_directory / "manifest.json"
         with manifest_path.open("x", encoding="utf-8") as metadata_file:
+            os.chmod(manifest_path, 0o600)
             json.dump({
                 "snapshot_id": str(manifest.snapshot_id),
                 "file_count": manifest.file_count,
@@ -339,13 +352,36 @@ def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) ->
                 "sha256": manifest.sha256,
                 "asset_paths": list(manifest.asset_paths),
             }, metadata_file)
-        os.chmod(manifest_path, 0o600)
-        temporary_pointer = project_directory / f".current-{uuid4().hex}"
-        temporary_pointer.write_text(str(manifest.snapshot_id), encoding="ascii")
-        os.replace(temporary_pointer, project_directory / "CURRENT")
+            metadata_file.flush()
+            os.fsync(metadata_file.fileno())
+        for directory, _, _ in os.walk(version_directory, topdown=False):
+            fsync_directory(Path(directory))
+        for directory in (project_directory, project_directory.parent, project_directory.parent.parent):
+            fsync_directory(directory)
     except BaseException:
+        # The version has never been referenced by CURRENT or PostgreSQL.
         shutil.rmtree(version_directory)
         raise
+    return manifest
+
+
+def begin_snapshot_publication(user_id: UUID, project_id: UUID, previous: UUID | None, candidate: UUID) -> None:
+    begin_publication(_project_directory(user_id, project_id), previous, candidate)
+
+
+def resolve_snapshot_publication(user_id: UUID, project_id: UUID, committed: UUID | None) -> bool:
+    directory = _project_directory(user_id, project_id)
+    if read_pending(directory) is None:
+        return False
+    return finish_publication(directory, committed, lambda candidate: read_snapshot_sources(user_id, project_id, candidate))
+
+
+def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) -> SnapshotManifest:
+    """Offline fixture utility. The authenticated upload route uses the DB protocol."""
+    manifest = stage_prepared_snapshot(user_id, project_id, prepare_snapshot(snapshot))
+    directory = _project_directory(user_id, project_id)
+    require_no_pending(directory)
+    atomic_text(directory / "CURRENT", str(manifest.snapshot_id))
     return manifest
 
 
@@ -357,6 +393,7 @@ def read_snapshot_manifest(user_id: UUID, project_id: UUID) -> SnapshotManifest 
             raise SnapshotValidationError("Snapshot directory is invalid")
         if directory.exists() and not directory.is_dir():
             raise SnapshotValidationError("Snapshot directory is invalid")
+    require_no_pending(project_directory)
     if pointer.is_symlink() or (getattr(pointer, "is_junction", None) and pointer.is_junction()):
         raise SnapshotValidationError("Snapshot pointer is invalid")
     if not pointer.exists():

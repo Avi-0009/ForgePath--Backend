@@ -24,11 +24,14 @@ from app.services.project_snapshots import (
     SourceSnapshot,
     list_project_snapshot_ids,
     read_snapshot_manifest,
-    store_snapshot,
+    prepare_snapshot,
+    stage_prepared_snapshot,
+    begin_snapshot_publication,
+    resolve_snapshot_publication,
 )
+from app.services.snapshot_recovery import durable_io
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
 from app.services.project_patch_reconciliation import find_applied_patch_task_ids
-from app.services.vector_store import VectorStoreError
 
 
 router = APIRouter(prefix="/projects", tags=["Project Sources"])
@@ -39,12 +42,35 @@ MAX_REQUEST_BYTES = MAX_SNAPSHOT_BYTES + 1_000_000
 async def _owned_project(db: AsyncSession, user_id: UUID, project_id: UUID, *, lock: bool = False) -> Project:
     query = select(Project).where(Project.id == project_id, Project.user_id == user_id)
     if lock:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     result = await db.execute(query)
     project = result.scalar_one_or_none()
     if project is None or project.status == "archived":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
     return project
+
+
+async def _resolve_failed_upload(db: AsyncSession, owner_id: UUID, project_id: UUID, journal_possible: bool) -> None:
+    """Discard the failed transaction, then read the actual commit decision.
+
+    A failed commit response can be ambiguous. Never restore a pointer based
+    solely on an exception. Acquire locks in the same order as upload/deletion.
+    If recovery cannot be proven, the durable journal stays for retry/startup.
+    """
+    try:
+        await db.rollback()
+        if journal_possible:
+            try:
+                row = (await db.execute(select(Project.snapshot_publication_id).where(
+                    Project.id == project_id, Project.user_id == owner_id,
+                ).with_for_update())).one_or_none()
+                if row is not None:
+                    async with index_lifecycle_lock:
+                        await durable_io(resolve_snapshot_publication, owner_id, project_id, row[0])
+            finally:
+                await db.rollback()
+    except Exception as exc:
+        logger.warning("Snapshot publication recovery remains pending (%s)", type(exc).__name__)
 
 
 @router.put("/{project_id}/snapshot", status_code=status.HTTP_201_CREATED)
@@ -54,8 +80,12 @@ async def upload_project_snapshot(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict:
-    """Accept only bounded text source files, never a filesystem path or archive."""
-    project = await _owned_project(db, user.id, project_id, lock=True)
+    """Stage bounded source and publish only a confirmed PostgreSQL decision."""
+    owner_id = user.id
+    # Authenticate and authorize first, but do not lock a project or keep the
+    # dependency's read transaction/connection during an untrusted slow upload.
+    await _owned_project(db, owner_id, project_id)
+    await db.rollback()
     declared_size = request.headers.get("content-length")
     if declared_size and (not declared_size.isdecimal() or int(declared_size) > MAX_REQUEST_BYTES):
         raise HTTPException(413, "Source upload exceeds the request limit")
@@ -65,90 +95,108 @@ async def upload_project_snapshot(
         if len(body) + len(chunk) > MAX_REQUEST_BYTES:
             raise HTTPException(413, "Source upload exceeds the request limit")
         body.extend(chunk)
-    cleanup_pending = False
-    async with index_lifecycle_lock:
-        try:
-            payload = SourceSnapshot.model_validate_json(body)
-            expected_snapshot = request.headers.get(
-                "x-forgepath-expected-snapshot-id"
-            )
-            if expected_snapshot == "missing":
-                current = await asyncio.to_thread(
-                    read_snapshot_manifest, user.id, project_id,
-                )
-                if current is not None:
-                    raise HTTPException(409, "A snapshot already exists. Refresh the project before restoring.")
-            elif expected_snapshot:
-                try:
-                    expected_snapshot_id = UUID(expected_snapshot)
-                except ValueError:
-                    raise HTTPException(400, "Invalid expected snapshot identifier") from None
-                current = await asyncio.to_thread(
-                    read_snapshot_manifest, user.id, project_id,
-                )
-                if current is None or current.snapshot_id != expected_snapshot_id:
-                    raise HTTPException(
-                        409,
-                        "The project snapshot changed before this update was uploaded",
-                    )
-            manifest = await asyncio.to_thread(store_snapshot, user.id, project_id, payload)
-        except (ValidationError, SnapshotValidationError, UnicodeError):
-            raise HTTPException(422, "Source snapshot contains invalid or prohibited files") from None
-        except SnapshotConfigurationError:
-            raise HTTPException(503, "Private project snapshot storage is not configured") from None
-        except OSError:
-            raise HTTPException(503, "Could not safely store the source snapshot") from None
+    try:
+        payload = SourceSnapshot.model_validate_json(body)
+        prepared = await asyncio.to_thread(prepare_snapshot, payload)
+    except (ValidationError, SnapshotValidationError, UnicodeError):
+        raise HTTPException(422, "Source snapshot contains invalid or prohibited files") from None
 
-        service = getattr(request.app.state, "workspace_indexing_service", None)
-        if service is not None:
-            try:
-                await asyncio.to_thread(
-                    remove_project_semantic_indexes, service, user.id, project_id,
-                    keep_snapshot_id=manifest.snapshot_id,
+    expected_snapshot = request.headers.get("x-forgepath-expected-snapshot-id")
+    expected_snapshot_id = None
+    if expected_snapshot and expected_snapshot != "missing":
+        try:
+            expected_snapshot_id = UUID(expected_snapshot)
+        except ValueError:
+            raise HTTPException(400, "Invalid expected snapshot identifier") from None
+
+    cleanup_pending = False
+    journal_possible = False
+    try:
+        # Same lock ordering as project deletion: project row, then lifecycle.
+        # Recheck ownership/archival state after the body is completely ready.
+        project = await _owned_project(db, owner_id, project_id, lock=True)
+        async with index_lifecycle_lock:
+            # Reconcile any prior interrupted request using the locked DB row.
+            await durable_io(resolve_snapshot_publication, owner_id, project_id, project.snapshot_publication_id)
+            current = await asyncio.to_thread(read_snapshot_manifest, owner_id, project_id)
+            if expected_snapshot == "missing" and current is not None:
+                raise HTTPException(409, "A snapshot already exists. Refresh the project before restoring.")
+            if expected_snapshot_id is not None and (
+                current is None or current.snapshot_id != expected_snapshot_id
+            ):
+                raise HTTPException(409, "The project snapshot changed before this update was uploaded")
+
+            manifest = await durable_io(stage_prepared_snapshot, owner_id, project_id, prepared)
+            previous_id = current.snapshot_id if current is not None else None
+            if manifest.snapshot_id != previous_id:
+                # Mark possible before the I/O: a disk error after atomic
+                # replacement may still have created the durable journal.
+                journal_possible = True
+                await durable_io(begin_snapshot_publication, owner_id, project_id, previous_id, manifest.snapshot_id)
+                project.snapshot_publication_id = manifest.snapshot_id
+
+            approved_tasks = (
+                await db.execute(
+                    select(ProjectReviewTask)
+                    .where(
+                        ProjectReviewTask.user_id == owner_id,
+                        ProjectReviewTask.project_id == project_id,
+                        ProjectReviewTask.patch_status == "approved",
+                    )
+                    .with_for_update()
                 )
-                jobs = getattr(request.app.state, "project_index_jobs", None)
-                if jobs is not None:
-                    await asyncio.to_thread(
-                        jobs.prune, user.id, project_id,
+            ).scalars().all()
+            applied_ids = find_applied_patch_task_ids(
+                approved_tasks,
+                ((source.relative_path, source.content) for source in payload.files),
+            )
+            applied_at = datetime.now(timezone.utc)
+            for task in approved_tasks:
+                if task.id in applied_ids:
+                    task.patch_status = "applied"
+                    task.applied_snapshot_id = manifest.snapshot_id
+                    task.applied_at = applied_at
+
+            project.status = "ready"
+            # The decision UUID, project status and applied patches commit in
+            # one transaction. No CURRENT or vector cleanup before this point.
+            await db.commit()
+            if journal_possible:
+                if not await durable_io(resolve_snapshot_publication, owner_id, project_id, manifest.snapshot_id):
+                    raise OSError("Committed snapshot publication journal is missing")
+                journal_possible = False
+
+            # Cleanup is best effort, only after committed publication.
+            service = getattr(request.app.state, "workspace_indexing_service", None)
+            try:
+                if service is not None:
+                    await durable_io(
+                        remove_project_semantic_indexes, service, owner_id, project_id,
                         keep_snapshot_id=manifest.snapshot_id,
                     )
-            except (OSError, ValueError, SnapshotConfigurationError, VectorStoreError):
-                logger.exception("Obsolete semantic vectors could not be cleaned up")
+                    jobs = getattr(request.app.state, "project_index_jobs", None)
+                    if jobs is not None:
+                        await durable_io(jobs.prune, owner_id, project_id, keep_snapshot_id=manifest.snapshot_id)
+                else:
+                    cleanup_pending = len(await asyncio.to_thread(
+                        list_project_snapshot_ids, owner_id, project_id,
+                    )) > 1
+            except Exception as exc:
+                logger.warning("Obsolete semantic index cleanup remains pending (%s)", type(exc).__name__)
                 cleanup_pending = True
-        else:
-            # A disabled embedding provider also means Chroma cleanup cannot
-            # be verified, so disclose that older versions may remain.
-            cleanup_pending = len(await asyncio.to_thread(
-                list_project_snapshot_ids, user.id, project_id,
-            )) > 1
+    except asyncio.CancelledError:
+        # Disk writes are drained by durable_io before releasing lifecycle
+        # locks. Session teardown rolls back uncommitted DB state; if commit
+        # was ambiguous, the journal remains for startup/next upload.
+        raise
+    except HTTPException:
+        await _resolve_failed_upload(db, owner_id, project_id, journal_possible)
+        raise
+    except Exception as exc:
+        await _resolve_failed_upload(db, owner_id, project_id, journal_possible)
+        logger.warning("Snapshot upload could not be confirmed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Snapshot upload could not be confirmed. Refresh the project or retry after recovery.") from None
 
-    approved_tasks = (
-        await db.execute(
-            select(ProjectReviewTask)
-            .where(
-                ProjectReviewTask.user_id == user.id,
-                ProjectReviewTask.project_id == project_id,
-                ProjectReviewTask.patch_status == "approved",
-            )
-            .with_for_update()
-        )
-    ).scalars().all()
-    applied_ids = find_applied_patch_task_ids(
-        approved_tasks,
-        (
-            (source.relative_path, source.content)
-            for source in payload.files
-        ),
-    )
-    applied_at = datetime.now(timezone.utc)
-    for task in approved_tasks:
-        if task.id in applied_ids:
-            task.patch_status = "applied"
-            task.applied_snapshot_id = manifest.snapshot_id
-            task.applied_at = applied_at
-
-    project.status = "ready"
-    await db.commit()
     return {
         "project_id": str(project_id),
         "snapshot_id": str(manifest.snapshot_id),
@@ -158,9 +206,7 @@ async def upload_project_snapshot(
         "status": "ready",
         "index_cleanup_pending": cleanup_pending,
         "applied_patch_count": len(applied_ids),
-        "applied_patch_task_ids": [
-            str(task_id) for task_id in sorted(applied_ids, key=str)
-        ],
+        "applied_patch_task_ids": [str(task_id) for task_id in sorted(applied_ids, key=str)],
     }
 
 

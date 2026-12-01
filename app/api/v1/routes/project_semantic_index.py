@@ -27,6 +27,7 @@ from app.services.project_snapshots import (
     read_snapshot_manifest, read_snapshot_sources,
 )
 from app.services.vector_store import VectorStoreError
+from app.services.snapshot_recovery import durable_io
 
 router = APIRouter(prefix="/projects", tags=["Project Semantic Index"])
 logger = logging.getLogger(__name__)
@@ -277,12 +278,12 @@ async def delete_project_semantic_index(
         raise HTTPException(503, "Semantic store must be configured to delete its vectors")
     async with index_lifecycle_lock:
         try:
-            result = await asyncio.to_thread(
+            result = await durable_io(
                 remove_project_semantic_indexes, service, user.id, project_id,
             )
             jobs = getattr(request.app.state, "project_index_jobs", None)
             if jobs is not None:
-                await asyncio.to_thread(jobs.prune, user.id, project_id)
+                await durable_io(jobs.prune, user.id, project_id)
         except (OSError, ValueError, SnapshotConfigurationError, VectorStoreError):
             logger.exception("Could not revoke project semantic index")
             raise HTTPException(503, "Could not safely remove project semantic index") from None

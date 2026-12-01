@@ -34,7 +34,15 @@ def deletion_index_service(active_service):
                 name = listed if isinstance(listed, str) else getattr(listed, "name", "")
                 if name == COLLECTION_NAME or name.startswith(COLLECTION_PREFIX):
                     collections.append(client.get_collection(name, embedding_function=None))
-        elif directory.exists() and any(directory.iterdir()):
+        elif directory.exists() and any(
+            entry.name != ".forgepath-api.lock"
+            or entry.is_symlink()
+            or (getattr(entry, "is_junction", None) and entry.is_junction())
+            or not entry.is_file()
+            or entry.stat().st_nlink != 1
+            or entry.stat().st_size != 0
+            for entry in directory.iterdir()
+        ):
             # Artifacts without their DB may indicate missing/corrupt storage.
             raise VectorStoreError("Vector database is missing but storage artifacts remain")
 

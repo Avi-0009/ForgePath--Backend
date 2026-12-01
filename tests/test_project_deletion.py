@@ -162,3 +162,15 @@ def test_missing_database_with_artifacts_fails_closed(storage):
     with pytest.raises(VectorStoreError):
         with cleanup.deletion_index_service(None):
             pytest.fail("Must not silently replace a missing vector DB")
+
+
+def test_only_api_lock_file_does_not_imply_missing_vector_db(storage):
+    from app.services.storage_ownership import storage_owner
+    directory = storage / "vectors"
+    with storage_owner(directory):
+        with cleanup.deletion_index_service(None) as service:
+            assert service.vector_store.delete_workspace("owned-namespace") == 0
+        (directory / "orphan-index").write_text("data", encoding="utf-8")
+        with pytest.raises(VectorStoreError):
+            with cleanup.deletion_index_service(None):
+                pytest.fail("Actual orphaned data must still fail closed")

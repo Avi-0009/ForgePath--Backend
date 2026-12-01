@@ -5,7 +5,6 @@ outside the scope of this module.
 """
 
 from datetime import datetime
-import asyncio
 import logging
 from typing import Annotated
 from uuid import UUID
@@ -28,6 +27,7 @@ from app.models.project_review import ProjectReview
 from app.models.project_test_job import ProjectTestJob
 from app.models.user import User
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
+from app.services.snapshot_recovery import durable_io
 from app.services.project_snapshots import (
     delete_project_snapshot_storage, SnapshotConfigurationError,
 )
@@ -314,9 +314,9 @@ async def delete_project(
                     cleanup_jobs = jobs if jobs is not None else ProjectIndexJobManager(cleanup_service)
                     cleanup_jobs.prune(current_user.id, project_id)
 
-            await asyncio.to_thread(purge_indexes)
-            await asyncio.to_thread(purge_project_conversations, current_user.id, project_id)
-            await asyncio.to_thread(delete_project_snapshot_storage, current_user.id, project_id)
+            await durable_io(purge_indexes)
+            await durable_io(purge_project_conversations, current_user.id, project_id)
+            await durable_io(delete_project_snapshot_storage, current_user.id, project_id)
         except HTTPException:
             raise
         except (SnapshotConfigurationError, ConversationStorageError, VectorStoreError, OSError, ValueError):

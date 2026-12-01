@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 from app.core.ai_usage_context import ai_usage_context
 from app.services.project_semantic_index import index_lifecycle_lock, index_project_snapshot
 from app.services.project_snapshots import read_snapshot_manifest
+from app.services.snapshot_publication import is_link
 from app.services.embedding_service import EmbeddingAuthorizationError
 from app.services.workspace_indexing import WorkspaceIndexingService
 
@@ -73,11 +74,55 @@ class ProjectIndexJobManager:
             job = json.loads(path.read_text(encoding="utf-8"))
         if job.get("user_id") != str(user_id) or job.get("project_id") != str(project_id):
             return None
-        if job["status"] in ACTIVE_STATES and job_id not in self._tasks:
-            # The process that owned this task was interrupted. Never resume
-            # embedding calls automatically after a restart.
-            self._update(job, status="interrupted", message="Server restarted. Confirm indexing again to retry.")
         return self._public(job)
+
+    def recover_interrupted(self) -> None:
+        """Startup only, after exclusive API storage ownership is acquired.
+
+        Status reads never write interruption state. A restart never resumes AI.
+        """
+        if self._tasks:
+            raise RuntimeError("Cannot recover indexing jobs while tasks are running")
+        root = self.service.vector_store.persist_directory / "jobs"
+        if is_link(root):
+            raise OSError("Unsafe indexing job directory")
+        if not root.exists():
+            return
+        if not root.is_dir():
+            raise OSError("Unsafe indexing job directory")
+        for owner_path in root.iterdir():
+            try:
+                owner = UUID(owner_path.name)
+            except ValueError:
+                continue
+            if owner.hex != owner_path.name:
+                continue
+            if is_link(owner_path) or not owner_path.is_dir():
+                raise OSError("Unsafe indexing owner directory")
+            for project_path in owner_path.iterdir():
+                try:
+                    project = UUID(project_path.name)
+                except ValueError:
+                    continue
+                if project.hex != project_path.name:
+                    continue
+                if is_link(project_path) or not project_path.is_dir():
+                    raise OSError("Unsafe indexing project directory")
+                for path in project_path.glob("*.json"):
+                    if is_link(path) or not path.is_file():
+                        raise OSError("Unsafe indexing job record")
+                    try:
+                        job_id = UUID(path.stem)
+                        if job_id.hex != path.stem:
+                            continue
+                        job = json.loads(path.read_text(encoding="utf-8"))
+                        if (job.get("job_id") != str(job_id) or job.get("user_id") != str(owner)
+                                or job.get("project_id") != str(project)):
+                            continue
+                        if job.get("status") in ACTIVE_STATES:
+                            self._update(job, status="interrupted", message="Server restarted. Confirm indexing again to retry.")
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        logger.warning("Invalid indexing job record left untouched")
 
     def latest(self, user_id: UUID, project_id: UUID, snapshot_id: UUID) -> dict | None:
         directory = self._directory(user_id, project_id)

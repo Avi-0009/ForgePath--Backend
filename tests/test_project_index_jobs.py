@@ -59,8 +59,15 @@ def test_running_job_is_marked_interrupted_after_restart(tmp_path):
         "snapshot_id": str(snapshot), "status": "running", "created_at": "2026-11-22T00:00:00+00:00",
         "updated_at": "2026-11-22T00:00:00+00:00", "message": "Embedding source batches",
     })
-    restored = _manager(tmp_path).get(user, project, job_id)
+    # Another manager's status read cannot declare the live job interrupted.
+    observer = _manager(tmp_path)
+    assert observer.get(user, project, job_id)["status"] == "running"
+    assert manager.get(user, project, job_id)["status"] == "running"
+    # Only exclusive-owner startup recovery may classify persisted active jobs.
+    observer.recover_interrupted()
+    restored = observer.get(user, project, job_id)
     assert restored["status"] == "interrupted"
+    assert not observer._tasks
 
 
 def test_latest_ignores_jobs_from_an_incompatible_embedding_model(tmp_path):
