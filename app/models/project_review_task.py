@@ -52,6 +52,10 @@ class ProjectReviewTask(Base):
             name="ck_project_review_tasks_patch_status",
         ),
         CheckConstraint(
+            "repair_workflow IS NULL OR jsonb_typeof(repair_workflow) = 'object'",
+            name="ck_project_review_tasks_repair_object",
+        ),
+        CheckConstraint(
             "severity IN ('critical', 'high', 'medium', 'low', 'info')",
             name="ck_project_review_tasks_severity",
         ),
@@ -191,6 +195,12 @@ class ProjectReviewTask(Base):
         JSONB,
         nullable=True,
     )
+
+    repair_workflow: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+
+    @property
+    def repair_requires_test_approval(self) -> bool:
+        return bool(self.repair_workflow and self.repair_workflow.get("revisions"))
 
     patch_error: Mapped[str | None] = mapped_column(
         String(300),

@@ -36,6 +36,7 @@ from app.models.project_review import ProjectReview
 from app.models.project_review_task import ProjectReviewTask
 from app.models.user import User
 from app.services.project_review_tasks import get_task_finding
+from app.services.test_execution.repair_workflow import bind_repair_approval, require_repair_export
 from app.services.project_snapshots import (
     SnapshotConfigurationError,
     SnapshotManifest,
@@ -96,6 +97,8 @@ class ProjectReviewTaskPatchDecision(BaseModel):
     status: Literal["approved", "rejected"]
     expected_snapshot_id: UUID
     expected_proposed_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    repair_test_job_id: UUID | None = None
+    acknowledge_remaining_failures: bool = False
 
 
 class ProjectReviewTaskPatchApplicationRequest(BaseModel):
@@ -141,6 +144,7 @@ class ProjectReviewTaskResponse(BaseModel):
         "applied",
     ]
     patch: CodePatchResponse | None
+    repair_requires_test_approval: bool = False
     patch_error: str | None
     patched_at: datetime | None
     applied_snapshot_id: UUID | None
@@ -785,7 +789,16 @@ async def decide_project_review_task_patch(
     ).hexdigest() != task.patch.get("original_sha256"):
         raise HTTPException(409, "The proposal source is no longer current")
 
+    changed_approval = False
+    if payload.status == "approved":
+        changed_approval = await bind_repair_approval(db, user.id, project_id, task,
+            payload.repair_test_job_id, payload.acknowledge_remaining_failures)
+    elif payload.repair_test_job_id is not None or payload.acknowledge_remaining_failures:
+        raise HTTPException(409, "Test evidence is only accepted for explicit repair approval")
     if repeated_decision:
+        if changed_approval:
+            await db.commit()
+            await db.refresh(task)
         return task
 
     task.patch_status = payload.status
@@ -963,7 +976,7 @@ async def prepare_project_review_task_patch_application(
 ) -> ProjectReviewTaskPatchApplicationResponse:
     """Authorize an exact browser-local write without accessing server paths."""
 
-    project = await _owned_project(db, user.id, project_id)
+    project = await _owned_project(db, user.id, project_id, lock=True)
     _require_ready_project(project)
     task = (
         await db.execute(
@@ -971,7 +984,7 @@ async def prepare_project_review_task_patch_application(
                 ProjectReviewTask.id == task_id,
                 ProjectReviewTask.project_id == project_id,
                 ProjectReviewTask.user_id == user.id,
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
     if task is None:
@@ -983,6 +996,7 @@ async def prepare_project_review_task_patch_application(
     ):
         raise HTTPException(409, "The snapshot or patch proposal changed. Refresh this task")
 
+    await require_repair_export(db, user.id, project_id, task)
     manifest, _, proposed_code, proposed_sha256, original_sha256 = (
         await _verified_approved_patch(user.id, project_id, task)
     )
@@ -1009,20 +1023,21 @@ async def download_project_review_task_patch(
 ) -> Response:
     """Export an approved, revalidated proposal without writing project files."""
 
-    await _owned_project(db, user.id, project_id)
+    await _owned_project(db, user.id, project_id, lock=True)
     task = (
         await db.execute(
             select(ProjectReviewTask).where(
                 ProjectReviewTask.id == task_id,
                 ProjectReviewTask.project_id == project_id,
                 ProjectReviewTask.user_id == user.id,
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
 
     if task is None:
         raise HTTPException(404, "Task not found")
 
+    await require_repair_export(db, user.id, project_id, task)
     diff = await _build_verified_patch_export(user.id, project_id, task)
     filename = f"forgepath-{task.id}.diff"
 

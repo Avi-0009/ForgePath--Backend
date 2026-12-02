@@ -1092,8 +1092,10 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
     owner, foreign = make_test_user(), make_test_user()
     project, other, foreign_project = uuid4(), uuid4(), uuid4()
     source = "value = 1\n"
+    test_source = "def test_value():\n    assert True\n\ndef test_other():\n    assert True\n"
     manifest = snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[
-        snapshots.SourceFile(relative_path="sample.py", content=source)]))
+        snapshots.SourceFile(relative_path="sample.py", content=source),
+        snapshots.SourceFile(relative_path="tests/test_value.py", content=test_source)]))
     patch = _build_patch_response("sample.py", source, hashlib.sha256(source.encode()).hexdigest(),
         _PatchProposal(summary="Update value", proposed_code="value = 2\n")).model_dump(mode="json")
     plan = TaskPlanningResponse(workspace_root="private-project-snapshot", task_summary="Fix value",
@@ -1199,7 +1201,7 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
         # TL05: seed the actual saved-snapshot baseline and distractors with
         # incompatible identity. The existing worker will execute the candidate.
         baseline_time = datetime.now(timezone.utc) - timedelta(minutes=5)
-        baseline_output = "= short test summary info =\nFAILED sample.py::test_value - AssertionError: assert 1 == 2\n1 failed, 2 passed in 0.1s\n"
+        baseline_output = "= short test summary info =\nFAILED tests/test_value.py::test_value - AssertionError: assert 1 == 2\n1 failed, 2 passed in 0.1s\n"
         def baseline_row(**changes):
             return ProjectTestJob(**{**dict(id=uuid4(), user_id=owner.id, project_id=project,
                 request_id=uuid4(), snapshot_id=manifest.snapshot_id, snapshot_sha256=manifest.sha256,
@@ -1255,7 +1257,7 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             assert analysis.comparison.state == "compared"
             assert analysis.comparison.baseline.job_id == baseline_job.id
             assert analysis.comparison.delta.failed == -1 and analysis.comparison.delta.passed == 1
-            assert analysis.comparison.resolved == ["sample.py::test_value"]
+            assert analysis.comparison.resolved == ["tests/test_value.py::test_value"]
             assert not analysis.comparison.introduced
             original = await jobs.get_job_analysis(project, baseline_job.id, actor, db, Response())
             assert original.comparison is None and original.report.summary.counts.failed == 1
@@ -1317,7 +1319,7 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             failed_job = await jobs.submit_job(project, request.model_copy(update={"request_id": uuid4()}), actor, db)
         def execute_failure(*, snapshot, **_):
             assert (snapshot / "sample.py").read_text() == "value = 2\n"
-            return sandbox.SandboxResult(1, False, "= short test summary info =\nFAILED sample.py::test_value - AssertionError: assert 2 == 3\n1 failed, 2 passed in 0.1s\n", "", False, False)
+            return sandbox.SandboxResult(1, False, "= short test summary info =\nFAILED tests/test_value.py::test_value - AssertionError: assert 2 == 3\n1 failed, 2 passed in 0.1s\n", "", False, False)
         monkeypatch.setattr(sandbox, "_run_prepared_snapshot", execute_failure)
         assert await worker.process_once("tl04-test-worker")
         async with sessions() as db:
@@ -1328,19 +1330,19 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
         # TL06: bind explicitly approved context to the same failed candidate, with no real AI calls.
         from app.services.test_execution.failure_investigation import InvestigationSelection, InvestigationRequest
         import json
-        selection = InvestigationSelection(failure_name="sample.py::test_value")
+        selection = InvestigationSelection(failure_name="tests/test_value.py::test_value")
         calls = []
         async def fake_completion(**kwargs):
             calls.append(kwargs)
             ctx = json.loads(kwargs["prompt"])
             assert ctx["failure_detail"] == "AssertionError: assert 2 == 3"
             assert ctx["baseline_detail"] == "AssertionError: assert 1 == 2"
-            assert [item["text"] for item in ctx["excerpts"]] == ["value = 1\n", "value = 2\n"]
+            assert [item["text"] for item in ctx["excerpts"]] == [test_source, "value = 1\n", "value = 2\n"]
             return SimpleNamespace(provider="test", model_id="fake", api_model="fake", text=json.dumps({
                 "summary": "A persistent assertion failure.", "likely_cause": "The value differs.",
                 "patch_effect": "The value changed but the test still fails.",
                 "evidence": [{"source_id": "failure", "quote": "assert 2 == 3"},
-                             {"source_id": "source_2", "quote": "value = 2"}],
+                             {"source_id": "source_3", "quote": "value = 2"}],
                 "files_to_inspect": ["sample.py"], "recommended_checks": ["Check the expected value."],
                 "limitations": ["Only an excerpt was provided."],
             }))
@@ -1399,6 +1401,138 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             assert (await jobs.get_job(project, queued.id, actor, db)).status == "passed"
             historical = await jobs.get_job_analysis(project, queued.id, actor, db, Response())
             assert historical.comparison.baseline.job_id == baseline_job.id
+        assert tree() == before
+        # TL07 + TL08: a separate ready task exercises revision persistence,
+        # sandbox isolation and the exact test-bound approval route. AI is mocked.
+        from app.services.test_execution import repair_workflow as repairs
+        from app.services.test_execution.repair_contract import RepairRequest
+        repair_task = task()
+        async with sessions.begin() as db:
+            db.add(repair_task)
+        parent_identity = identity.model_copy(update={"task_id": repair_task.id})
+        repair_submit = request.model_copy(update={"request_id": uuid4(), "candidate": parent_identity})
+        async with sessions() as db:
+            repair_parent = await jobs.submit_job(project, repair_submit, actor, db)
+        def parent_failure(*, snapshot, **_):
+            assert (snapshot / "sample.py").read_text() == "value = 2\n"
+            return sandbox.SandboxResult(1, False,
+                "= short test summary info =\nFAILED tests/test_value.py::test_value - AssertionError: assert 2 == 3\n"
+                "FAILED tests/test_value.py::test_other - AssertionError: assert 0 == 1\n2 failed, 1 passed in 0.1s\n", "", False, False)
+        monkeypatch.setattr(sandbox, "_run_prepared_snapshot", parent_failure)
+        assert await worker.process_once("tl07-parent-worker")
+        async def repair_investigation(**kwargs):
+            context = json.loads(kwargs["prompt"])
+            assert context["job_id"] == str(repair_parent.id)
+            assert context["failure_detail"] == "AssertionError: assert 2 == 3"
+            assert [item["text"] for item in context["excerpts"]] == [test_source, "value = 1\n", "value = 2\n"]
+            return SimpleNamespace(provider="test", model_id="fake", api_model="fake", text=json.dumps({
+                "summary": "Value still incorrect", "likely_cause": "The proposed value is 2, not 3",
+                "patch_effect": "The value changed but still fails the selected check",
+                "evidence": [{"source_id": "failure", "quote": "assert 2 == 3"},
+                             {"source_id": "source_3", "quote": "value = 2"}],
+                "files_to_inspect": ["sample.py"], "recommended_checks": ["Check expected value"], "limitations": []}))
+        monkeypatch.setattr(jobs, "generate_completion", repair_investigation)
+        async with sessions() as db:
+            preview = await jobs.preview_test_investigation(project, repair_parent.id, selection, actor, db, Response())
+            result = await jobs.investigate_test_failure(project, repair_parent.id,
+                InvestigationRequest(**selection.model_dump(), approval="investigate", context_sha256=preview.context_sha256), actor, db, Response())
+            assert result.context_sha256 == preview.context_sha256
+        async with sessions() as db:
+            state = await jobs.read_test_repair_state(project, repair_parent.id, actor, db, Response())
+            assert state["can_generate"] and state["investigation"]["result"]["context_sha256"] == preview.context_sha256
+            assert state["history"] == []
+        repair_payload = RepairRequest(investigation_id=state["investigation"]["id"],
+            context_sha256=preview.context_sha256, approval="generate_repair")
+        repair_calls = []
+        async def fake_repair(**kwargs):
+            repair_calls.append(kwargs)
+            context = json.loads(kwargs["prompt"])
+            assert context["context"]["job_id"] == str(repair_parent.id)
+            assert context["diagnosis"]["evidence"][1]["quote"] == "value = 2"
+            return SimpleNamespace(provider="test", model_id="fake", api_model="fake", text=json.dumps({
+                "summary": "Repair selected value", "proposed_code": "value = 3\n"}))
+        monkeypatch.setattr(repairs, "generate_completion", fake_repair)
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await jobs.create_test_repair(project, repair_parent.id, repair_payload, SimpleNamespace(id=foreign.id), db, Response())
+            assert exc.value.status_code == 404 and not repair_calls
+            with pytest.raises(HTTPException) as exc:
+                await jobs.create_test_repair(project, repair_parent.id, repair_payload.model_copy(update={"context_sha256": "0" * 64}), actor, db, Response())
+            assert exc.value.status_code == 409 and not repair_calls
+            generated = await jobs.create_test_repair(project, repair_parent.id, repair_payload, actor, db, Response())
+            assert len(repair_calls) == 1 and generated["parent_job_id"] == str(repair_parent.id)
+        revision_identity = CandidateIdentity.model_validate(generated["candidate"])
+        assert revision_identity.proposed_sha256 != parent_identity.proposed_sha256
+        assert revision_identity.original_sha256 == parent_identity.original_sha256
+        assert tree() == before
+        decision = routes.ProjectReviewTaskPatchDecision(status="approved", expected_snapshot_id=manifest.snapshot_id,
+            expected_proposed_sha256=revision_identity.proposed_sha256)
+        application = routes.ProjectReviewTaskPatchApplicationRequest(expected_snapshot_id=manifest.snapshot_id,
+            expected_proposed_sha256=revision_identity.proposed_sha256)
+        async with sessions() as db:
+            state = await jobs.read_test_repair_state(project, repair_parent.id, actor, db, Response())
+            assert not state["current"] and not state["can_generate"] and len(state["history"]) == 1
+            assert state["history"][0]["parent_sha256"] == parent_identity.proposed_sha256
+            assert state["current_patch"]["proposed_code"] == "value = 3\n"
+            stored = await db.get(ProjectReviewTask, repair_task.id)
+            assert stored.patch_status == "ready" and stored.repair_workflow["revisions"][0]["parent_patch"] == patch
+            assert (await jobs.get_job(project, repair_parent.id, actor, db)).status == "failed"
+            with pytest.raises(HTTPException) as exc:
+                await routes.decide_project_review_task_patch(project, repair_task.id, decision, actor, db)
+            assert exc.value.status_code == 409
+            with pytest.raises(HTTPException) as exc:
+                await routes.prepare_project_review_task_patch_application(project, repair_task.id, application, Response(), actor, db)
+            assert exc.value.status_code == 409
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await jobs.create_test_repair(project, repair_parent.id, repair_payload, actor, db, Response())
+            assert exc.value.status_code == 409 and len(repair_calls) == 1
+            new_job = await jobs.submit_job(project, repair_submit.model_copy(update={"request_id": uuid4(), "candidate": revision_identity}), actor, db)
+        def repaired_run(*, snapshot, **_):
+            assert (snapshot / "sample.py").read_text() == "value = 3\n"
+            assert (snapshot / "tests" / "test_value.py").read_text() == test_source
+            return sandbox.SandboxResult(1, False,
+                "= short test summary info =\nFAILED tests/test_value.py::test_other - AssertionError: assert 0 == 1\n1 failed, 2 passed in 0.1s\n", "", False, False)
+        monkeypatch.setattr(sandbox, "_run_prepared_snapshot", repaired_run)
+        assert await worker.process_once("tl08-repair-worker")
+        async with sessions() as db:
+            state = await jobs.read_test_repair_state(project, new_job.id, actor, db, Response())
+            assert state["approval_check"]["eligible"] and state["approval_check"]["remaining_failures"] == ["tests/test_value.py::test_other"]
+            with pytest.raises(HTTPException) as exc:
+                await routes.decide_project_review_task_patch(project, repair_task.id,
+                    decision.model_copy(update={"repair_test_job_id": repair_parent.id, "acknowledge_remaining_failures": True}), actor, db)
+            assert exc.value.status_code == 409
+            with pytest.raises(HTTPException) as exc:
+                await routes.decide_project_review_task_patch(project, repair_task.id,
+                    decision.model_copy(update={"repair_test_job_id": new_job.id}), actor, db)
+            assert exc.value.status_code == 409
+            decided = await routes.decide_project_review_task_patch(project, repair_task.id,
+                decision.model_copy(update={"repair_test_job_id": new_job.id, "acknowledge_remaining_failures": True}), actor, db)
+            assert decided.patch_status == "approved"
+        async with sessions() as db:
+            state = await jobs.read_test_repair_state(project, new_job.id, actor, db, Response())
+            assert state["approval"]["evidence"]["job_id"] == str(new_job.id)
+            assert state["approval"]["acknowledged_remaining_failures"] is True
+            authorized = await routes.prepare_project_review_task_patch_application(project, repair_task.id, application, Response(), actor, db)
+            assert authorized.proposed_code == "value = 3\n"
+            exported = await routes.download_project_review_task_patch(project, repair_task.id, actor, db)
+            assert b"+value = 3" in exported.body
+        # A newer exact attempt invalidates export until the user authorizes that evidence.
+        async with sessions() as db:
+            later_repair = await jobs.submit_job(project, repair_submit.model_copy(update={"request_id": uuid4(), "candidate": revision_identity}), actor, db)
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await routes.download_project_review_task_patch(project, repair_task.id, actor, db)
+            assert exc.value.status_code == 409
+        assert await worker.process_once("tl08-retest-worker")
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await routes.prepare_project_review_task_patch_application(project, repair_task.id, application, Response(), actor, db)
+            assert exc.value.status_code == 409
+            decided = await routes.decide_project_review_task_patch(project, repair_task.id,
+                decision.model_copy(update={"repair_test_job_id": later_repair.id, "acknowledge_remaining_failures": True}), actor, db)
+            assert decided.repair_workflow["revisions"][0]["approval"]["evidence"]["job_id"] == str(later_repair.id)
+            assert len(decided.repair_workflow["revisions"][0]["approval_history"]) == 1
         assert tree() == before
         # A superseded snapshot no longer exposes either proposal.
         snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[

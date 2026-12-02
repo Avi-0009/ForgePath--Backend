@@ -20,6 +20,8 @@ from app.services.test_execution.failure_investigation import (
     canonical_context, validate_diagnosis,
 )
 from app.services.test_execution.investigation_loader import load_investigation
+from app.services.test_execution.repair_contract import RepairRequest
+from app.services.test_execution.repair_workflow import save_investigation, get_repair_state, generate_repair
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
@@ -279,10 +281,30 @@ async def investigate_test_failure(project_id: UUID, job_id: UUID, payload: Inve
     current = await load_investigation(db, owner, project_id, job_id, selection)
     if current.context_sha256 != preview.context_sha256:
         raise HTTPException(409, "Investigation context changed during AI execution. Preview again; charges may have applied.")
-    return InvestigationResult(context_sha256=preview.context_sha256, project_id=project_id,
+    result = InvestigationResult(context_sha256=preview.context_sha256, project_id=project_id,
         job_id=job_id, snapshot_id=preview.context.snapshot_id, failure_name=payload.failure_name,
         provider=completion.provider, model_id=completion.model_id, api_model=completion.api_model,
         diagnosis=diagnosis)
+    # Server-generated diagnosis only. The ready candidate's owner explicitly
+    # authorized this request; retain it for a separately authorized repair.
+    await save_investigation(db, owner, preview, result)
+    return result
+
+
+@router.get("/{project_id}/tests/jobs/{job_id}/repair-state")
+async def read_test_repair_state(project_id: UUID, job_id: UUID,
+    user: Annotated[User, Depends(get_current_user)], db: Annotated[AsyncSession, Depends(get_db)], response: Response):
+    """Owner-scoped saved investigation, revision history and exact approval evidence."""
+    response.headers["Cache-Control"] = "no-store"
+    return await get_repair_state(db, user.id, project_id, job_id)
+
+
+@router.post("/{project_id}/tests/jobs/{job_id}/repair")
+async def create_test_repair(project_id: UUID, job_id: UUID, payload: RepairRequest,
+    user: Annotated[User, Depends(get_current_user_with_usage_context)], db: Annotated[AsyncSession, Depends(get_db)], response: Response):
+    """Explicit provider request. Save an unapproved revision; never execute or apply it."""
+    response.headers["Cache-Control"] = "no-store"
+    return await generate_repair(db, user.id, project_id, job_id, payload)
 
 
 @router.post("/{project_id}/tests/jobs/{job_id}/cancel", response_model=TestJobResponse)
