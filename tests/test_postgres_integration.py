@@ -1154,6 +1154,64 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             with pytest.raises(HTTPException) as exc:
                 await routes.list_test_patch_candidates(project, SimpleNamespace(id=foreign.id), db, limit=10)
             assert exc.value.status_code == 404
+        # TL03: use the exact discovered identity, not client-supplied source.
+        from app.api.v1.routes import project_test_jobs as jobs
+        from app.services.test_execution import worker, sandbox
+        from app.models.project_test_job import ProjectTestJob
+        from app.services.test_execution.candidate import CandidateIdentity
+        from sqlalchemy import update
+        identity = CandidateIdentity(task_id=ready.id, relative_path="sample.py", snapshot_sha256=manifest.sha256,
+            original_sha256=patch["original_sha256"], proposed_sha256=patch["proposed_sha256"])
+        request = jobs.SubmitTestJob(execution_target="proposed_patch", candidate=identity,
+            request_id=uuid4(), expected_snapshot_id=manifest.snapshot_id, runner="pytest", approval="run")
+        actor = SimpleNamespace(id=owner.id)
+        for forged in (identity.model_copy(update={"task_id": invalid[0].id}),
+                       identity.model_copy(update={"task_id": invalid[-1].id}),
+                       identity.model_copy(update={"proposed_sha256": "0" * 64}),
+                       identity.model_copy(update={"relative_path": "../sample.py"})):
+            async with sessions() as db:
+                with pytest.raises(HTTPException) as exc:
+                    await jobs.submit_job(project, request.model_copy(update={"candidate": forged}), actor, db)
+                assert exc.value.status_code == 409
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await jobs.submit_job(project, request, SimpleNamespace(id=foreign.id), db)
+            assert exc.value.status_code == 404
+        async with sessions() as db:
+            queued = await jobs.submit_job(project, request, actor, db)
+            assert queued.execution_target == "proposed_patch" and queued.candidate == identity.model_dump()
+        async with sessions() as db:
+            assert (await jobs.submit_job(project, request, actor, db)).id == queued.id
+            with pytest.raises(HTTPException) as exc:
+                await jobs.submit_job(project, request.model_copy(update={"candidate": identity.model_copy(update={"task_id": approved.id})}), actor, db)
+            assert exc.value.status_code == 409
+        # An old worker's running transition cannot claim a candidate.
+        async with sessions() as db:
+            with pytest.raises(IntegrityError):
+                await db.execute(update(ProjectTestJob).where(ProjectTestJob.id == queued.id).values(status="running"))
+            await db.rollback()
+        monkeypatch.setattr(worker, "SessionLocal", sessions)
+        def execute_copy(*, snapshot, **_):
+            assert (snapshot / "sample.py").read_text() == "value = 2\n"
+            return sandbox.SandboxResult(0, False, "candidate passed", "", False, False)
+        monkeypatch.setattr(sandbox, "_run_prepared_snapshot", execute_copy)
+        assert await worker.process_once("tl03-test-worker")
+        async with sessions() as db:
+            result = await jobs.get_job(project, queued.id, actor, db)
+            assert result.status == "passed" and result.candidate == identity.model_dump()
+            assert jobs.TestJobResponse.model_validate(result).candidate == identity
+            assert (await db.get(ProjectReviewTask, ready.id)).patch_status == "ready"
+        assert tree() == before
+        # A rejected proposal after queuing fails closed instead of running the saved snapshot.
+        async with sessions() as db:
+            second = await jobs.submit_job(project, request.model_copy(update={"request_id": uuid4()}), actor, db)
+        async with sessions.begin() as db:
+            (await db.get(ProjectReviewTask, ready.id)).patch_status = "rejected"
+        monkeypatch.setattr(sandbox, "_run_prepared_snapshot", lambda **_: pytest.fail("rejected proposal executed"))
+        assert await worker.process_once("tl03-test-worker")
+        async with sessions() as db:
+            assert (await jobs.get_job(project, second.id, actor, db)).status == "stale"
+        assert tree() == before
         # A superseded snapshot no longer exposes either proposal.
         snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[
             snapshots.SourceFile(relative_path="sample.py", content="value = 3\n")]))

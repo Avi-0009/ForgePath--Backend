@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,22 +17,32 @@ from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
 from app.models.user import User
 from app.services.project_snapshots import SnapshotConfigurationError, SnapshotValidationError, read_snapshot_manifest
 
+from app.services.test_execution.candidate import CandidateChanged, CandidateIdentity, resolve_candidate
+
 router = APIRouter(prefix="/projects", tags=["Project Test Jobs"])
 
 
 class SubmitTestJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    execution_target: Literal["saved_snapshot"] = "saved_snapshot"
+    execution_target: Literal["saved_snapshot", "proposed_patch"] = "saved_snapshot"
+    candidate: CandidateIdentity | None = None
     request_id: UUID
     expected_snapshot_id: UUID
     runner: Literal["pytest", "npm", "go"]
     timeout_seconds: int = Field(default=120, ge=1, le=600)
     approval: Literal["run"]
 
+    @model_validator(mode="after")
+    def validate_target(self):
+        if (self.execution_target == "proposed_patch") != (self.candidate is not None):
+            raise ValueError("Proposed-patch execution requires exactly one candidate identity; snapshot execution forbids it.")
+        return self
+
 
 class TestJobResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    execution_target: Literal["saved_snapshot"] = "saved_snapshot"
+    execution_target: Literal["saved_snapshot", "proposed_patch"] = "saved_snapshot"
+    candidate: CandidateIdentity | None = None
     id: UUID
     project_id: UUID
     snapshot_id: UUID
@@ -102,8 +112,9 @@ async def submit_job(project_id: UUID, payload: SubmitTestJob,
     previous = (await db.execute(owned_jobs(user.id, project_id).where(
         ProjectTestJob.request_id == payload.request_id))).scalar_one_or_none()
     if previous is not None:
-        if (previous.snapshot_id, previous.runner, previous.timeout_seconds) != (
-            payload.expected_snapshot_id, payload.runner, payload.timeout_seconds
+        expected_candidate = payload.candidate.model_dump() if payload.candidate else None
+        if (previous.snapshot_id, previous.runner, previous.timeout_seconds, previous.execution_target, previous.candidate) != (
+            payload.expected_snapshot_id, payload.runner, payload.timeout_seconds, payload.execution_target, expected_candidate
         ):
             raise HTTPException(409, "This request ID was already used with different execution settings.")
         return previous
@@ -112,6 +123,18 @@ async def submit_job(project_id: UUID, payload: SubmitTestJob,
     manifest = await current_manifest(user.id, project_id)
     if manifest is None or manifest.snapshot_id != payload.expected_snapshot_id:
         raise HTTPException(409, "Project snapshot changed. Refresh and approve again.")
+    candidate_fields = {}
+    if payload.candidate is not None:
+        if manifest.sha256 != payload.candidate.snapshot_sha256:
+            raise HTTPException(409, "The selected snapshot changed. Select the candidate again.")
+        try:
+            await resolve_candidate(db, user.id, project_id, manifest.snapshot_id, payload.candidate)
+        except CandidateChanged:
+            raise HTTPException(409, "The selected patch is no longer eligible or intact. Refresh and select again.") from None
+        candidate_fields = dict(candidate_task_id=payload.candidate.task_id,
+                                candidate_relative_path=payload.candidate.relative_path,
+                                candidate_original_sha256=payload.candidate.original_sha256,
+                                candidate_proposed_sha256=payload.candidate.proposed_sha256)
     active = (await db.execute(owned_jobs(user.id, project_id).where(
         ProjectTestJob.status.in_(["queued", "running"])))).scalar_one_or_none()
     if active is not None:
@@ -123,7 +146,8 @@ async def submit_job(project_id: UUID, payload: SubmitTestJob,
             raise HTTPException(409, "This project already has a queued or running test job. Open its history.")
     job = ProjectTestJob(user_id=user.id, project_id=project_id, request_id=payload.request_id,
                          snapshot_id=manifest.snapshot_id, snapshot_sha256=manifest.sha256,
-                         runner=payload.runner, timeout_seconds=payload.timeout_seconds)
+                         runner=payload.runner, timeout_seconds=payload.timeout_seconds,
+                         execution_target=payload.execution_target, **candidate_fields)
     db.add(job)
     try:
         await db.commit()

@@ -29,6 +29,18 @@ class ProjectTestJob(Base):
         CheckConstraint("runner IN ('pytest','npm','go')", name="ck_project_test_job_runner"),
         CheckConstraint("timeout_seconds BETWEEN 1 AND 600", name="ck_project_test_job_timeout"),
         CheckConstraint("status IN ('queued','running','passed','failed','timed_out','error','cancelled','stale')", name="ck_project_test_job_status"),
+        CheckConstraint(
+            "(execution_target = 'saved_snapshot' AND candidate_task_id IS NULL "
+            "AND candidate_relative_path IS NULL AND candidate_original_sha256 IS NULL "
+            "AND candidate_proposed_sha256 IS NULL AND NOT candidate_claimed) OR "
+            "(execution_target = 'proposed_patch' AND candidate_task_id IS NOT NULL "
+            "AND candidate_relative_path IS NOT NULL AND length(candidate_relative_path) > 0 "
+            "AND candidate_original_sha256 IS NOT NULL AND length(candidate_original_sha256) = 64 "
+            "AND candidate_proposed_sha256 IS NOT NULL AND length(candidate_proposed_sha256) = 64)",
+            name="ck_project_test_job_target_identity",
+        ),
+        CheckConstraint("execution_target <> 'proposed_patch' OR status <> 'running' OR candidate_claimed",
+                        name="ck_project_test_job_candidate_claim"),
         Index("ix_project_test_job_history", "user_id", "project_id", "created_at"),
         Index("ix_project_test_job_lease", "status", "lease_expires_at"),
         Index("uq_project_test_job_active", "project_id", unique=True,
@@ -41,6 +53,12 @@ class ProjectTestJob(Base):
     request_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
     snapshot_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
     snapshot_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    execution_target: Mapped[str] = mapped_column(String(16), nullable=False, default="saved_snapshot", server_default="saved_snapshot")
+    candidate_task_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
+    candidate_relative_path: Mapped[str | None] = mapped_column(String(1024))
+    candidate_original_sha256: Mapped[str | None] = mapped_column(String(64))
+    candidate_proposed_sha256: Mapped[str | None] = mapped_column(String(64))
+    candidate_claimed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     runner: Mapped[str] = mapped_column(String(16), nullable=False)
     timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", server_default="queued")
@@ -58,6 +76,14 @@ class ProjectTestJob(Base):
     stderr_truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     error_message: Mapped[str | None] = mapped_column(String(240))
     cleanup_blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def candidate(self) -> dict | None:
+        if self.execution_target != "proposed_patch":
+            return None
+        return {"task_id": self.candidate_task_id, "relative_path": self.candidate_relative_path,
+                "snapshot_sha256": self.snapshot_sha256, "original_sha256": self.candidate_original_sha256,
+                "proposed_sha256": self.candidate_proposed_sha256}
 
     @property
     def queue_wait_ms(self) -> int:

@@ -20,6 +20,7 @@ from app.services.project_snapshots import (
     read_snapshot_sources,
 )
 from app.services.test_execution import sandbox
+from app.services.test_execution.candidate import CandidateChanged, ResolvedCandidate, overlay_candidate
 from app.services.test_execution.runner import TestRunner
 
 
@@ -113,8 +114,11 @@ def execute_project_tests(
     container_name: str | None = None,
     should_cancel: Callable[[], bool] | None = None,
     heartbeat: Callable[[], None] | None = None,
+    candidate: ResolvedCandidate | None = None,
 ) -> ProjectTestResult:
     """Execute a snapshot after the caller has verified project ownership."""
+    if candidate is not None and (not streamed or expected_snapshot_sha256 != candidate.identity.snapshot_sha256):
+        raise CandidateChanged("Candidate testing requires the approved queued snapshot identity.")
     if not 1 <= timeout_seconds <= 600:
         raise ProjectTestConfigurationError("Invalid test timeout.")
     if runner not in sandbox.SANDBOX_RUNNERS:
@@ -134,6 +138,8 @@ def execute_project_tests(
             files = dict(sources)
             if not files or len(files) != len(sources):
                 raise ProjectTestUnavailable("Project snapshot is unavailable.")
+            if candidate is not None:
+                files = overlay_candidate(files, candidate)
             _validate_runner_metadata(files, runner)
             # Keep the copy private and alive until Docker cleanup finishes.
             with tempfile.TemporaryDirectory(prefix="forgepath-project-test-") as tmp:

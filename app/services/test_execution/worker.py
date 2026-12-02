@@ -15,6 +15,7 @@ from app.db.session import SessionLocal
 from app.models.project import Project
 from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
 from app.services.project_snapshots import read_snapshot_manifest
+from app.services.test_execution.candidate import CandidateChanged, CandidateIdentity, resolve_candidate
 from app.services.test_execution.project_runner import (
     ProjectSnapshotChanged, ProjectTestConfigurationError,
     ProjectTestCleanupUnverified, ProjectTestUnavailable, execute_project_tests,
@@ -90,6 +91,8 @@ async def claim_job(worker_id: str) -> UUID | None:
             job.finished_at = _now()
         else:
             job.status = "running"
+            if job.execution_target == "proposed_patch":
+                job.candidate_claimed = True
             job.started_at = _now()
             job.worker_id = worker_id
             job.lease_expires_at = _now() + timedelta(seconds=LEASE_SECONDS)
@@ -163,6 +166,7 @@ async def process_once(worker_id: str | None = None) -> bool:
         user_id, project_id = job.user_id, job.project_id
         snapshot_id, sha = job.snapshot_id, job.snapshot_sha256
         runner, timeout = job.runner, job.timeout_seconds
+        target, candidate_data = job.execution_target, job.candidate
 
     try:
         async with SessionLocal() as db:
@@ -187,14 +191,30 @@ async def process_once(worker_id: str | None = None) -> bool:
         if cancelled:
             await _finish(job_id, worker_id, status="cancelled")
             return True
+        candidate_options = {}
+        if target == "proposed_patch":
+            identity = CandidateIdentity.model_validate(candidate_data)
+            async with SessionLocal() as db:
+                candidate = await resolve_candidate(db, user_id, project_id, snapshot_id, identity)
+            # The resolution may take time; recheck the lease and cancellation before staging.
+            cancelled = await _tick(job_id, worker_id)
+            if cancelled:
+                await _finish(job_id, worker_id, status="cancelled")
+                return True
+            candidate_options["candidate"] = candidate
+        elif target != "saved_snapshot":
+            raise CandidateChanged("Unsupported execution target.")
         result = await asyncio.to_thread(
             execute_project_tests, user_id=user_id, project_id=project_id,
             expected_snapshot_id=snapshot_id, expected_snapshot_sha256=sha,
             runner=runner, timeout_seconds=timeout,
             streamed=True, container_name=_container_name(job_id),
-            should_cancel=lambda: cancelled, heartbeat=heartbeat,
+            should_cancel=lambda: cancelled, heartbeat=heartbeat, **candidate_options,
         )
         await _finish(job_id, worker_id, result)
+    except CandidateChanged:
+        await _finish(job_id, worker_id, status="stale",
+                      message="The selected patch or snapshot is no longer eligible or intact.")
     except ProjectSnapshotChanged:
         await _finish(job_id, worker_id, status="stale",
                       message="The approved project snapshot is no longer active.")
