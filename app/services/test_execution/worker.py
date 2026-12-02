@@ -9,11 +9,11 @@ import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from app.db.session import SessionLocal
 from app.models.project import Project
-from app.models.project_test_job import ProjectTestJob
+from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
 from app.services.project_snapshots import read_snapshot_manifest
 from app.services.test_execution.project_runner import (
     ProjectSnapshotChanged, ProjectTestConfigurationError,
@@ -24,6 +24,7 @@ from app.services.test_execution.sandbox import MAX_OUTPUT_BYTES, SandboxError, 
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 30
 POLL_SECONDS = 2
+HEARTBEAT_SECONDS = 5
 
 
 def _now() -> datetime:
@@ -54,7 +55,8 @@ async def recover_expired() -> bool:
             await asyncio.to_thread(_verify_container_cleanup, _container_name(job.id))
         except SandboxError:
             logger.exception("Could not verify cleanup for expired test job %s", job.id)
-            await db.rollback()
+            job.cleanup_blocked_at = job.cleanup_blocked_at or _now()
+            await db.commit()
             return False
         job.status = "cancelled" if job.cancel_requested_at is not None else "error"
         job.error_message = None if job.cancel_requested_at is not None else (
@@ -68,6 +70,13 @@ async def recover_expired() -> bool:
 
 async def claim_job(worker_id: str) -> UUID | None:
     async with SessionLocal() as db:
+        # Serialize the capacity check and claim in one short write transaction.
+        # UPDATE also takes a write lock on SQLite, where FOR UPDATE is ignored.
+        locked = await db.execute(update(TestWorkerSlot).where(TestWorkerSlot.id == 1).values(id=1))
+        if locked.rowcount != 1:
+            raise RuntimeError("Test Lab worker slot is missing. Check the database migration.")
+        if await db.scalar(select(ProjectTestJob.id).where(ProjectTestJob.status == "running").limit(1)):
+            return None
         job = (await db.execute(select(ProjectTestJob).join(
             Project, Project.id == ProjectTestJob.project_id,
         ).where(
@@ -94,7 +103,7 @@ async def _tick(job_id: UUID, worker_id: str) -> bool:
             ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
             ProjectTestJob.status == "running",
         ).with_for_update())).scalar_one_or_none()
-        if job is None:
+        if job is None or job.cleanup_blocked_at is not None:
             raise RuntimeError("Test job lease was lost.")
         job.lease_expires_at = _now() + timedelta(seconds=LEASE_SECONDS)
         cancelled = job.cancel_requested_at is not None
@@ -109,7 +118,7 @@ async def _finish(job_id: UUID, worker_id: str, result=None, *, status: str | No
             ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
             ProjectTestJob.status == "running",
         ).with_for_update())).scalar_one_or_none()
-        if job is None:
+        if job is None or job.cleanup_blocked_at is not None:
             return
         job.status = "cancelled" if job.cancel_requested_at is not None else (status or result.status)
         job.finished_at = _now()
@@ -137,24 +146,14 @@ async def _mark_cleanup_pending(job_id: UUID, worker_id: str) -> None:
         if job is not None:
             job.lease_expires_at = _now() - timedelta(seconds=1)
             job.error_message = "Waiting for verified sandbox cleanup."
+            job.cleanup_blocked_at = _now()
             await db.commit()
-
-
-async def _has_running_job() -> bool:
-    # Single worker/single engine deployment: do not start more work while
-    # recovery is outstanding, including a previous process's live lease.
-    async with SessionLocal() as db:
-        return (await db.execute(select(ProjectTestJob.id).where(
-            ProjectTestJob.status == "running",
-        ).limit(1))).scalar_one_or_none() is not None
 
 
 async def process_once(worker_id: str | None = None) -> bool:
     """Recover one abandoned run or execute one approved job."""
     if await recover_expired():
         return True
-    if await _has_running_job():
-        return False
     worker_id = worker_id or uuid4().hex
     job_id = await claim_job(worker_id)
     if job_id is None:
@@ -213,7 +212,21 @@ async def process_once(worker_id: str | None = None) -> bool:
     return True
 
 
-async def run_forever() -> None:
+async def report_availability() -> None:
+    while True:
+        try:
+            async with SessionLocal() as db:
+                result = await db.execute(update(TestWorkerSlot).where(TestWorkerSlot.id == 1)
+                                          .values(last_heartbeat_at=_now()))
+                if result.rowcount != 1:
+                    raise RuntimeError("Test Lab worker slot is missing.")
+                await db.commit()
+        except Exception:
+            logger.exception("Could not persist Test Lab heartbeat")
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+
+
+async def _consume() -> None:
     worker_id = uuid4().hex
     while True:
         try:
@@ -222,6 +235,12 @@ async def run_forever() -> None:
         except Exception:
             logger.exception("Test worker iteration failed")
             await asyncio.sleep(POLL_SECONDS)
+
+
+async def run_forever() -> None:
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(report_availability())
+        tasks.create_task(_consume())
 
 
 if __name__ == "__main__":

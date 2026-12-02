@@ -248,13 +248,23 @@ async def test_project_test_worker_claim_is_exclusive(migrated_database, monkeyp
                 request_id=uuid4(), expected_snapshot_id=snapshot_id,
                 runner="pytest", approval="run",
             ), owner, db)
-        claims = await asyncio.gather(worker.claim_job("claim-a"), worker.claim_job("claim-b"))
-        assert claims.count(job.id) == 1 and claims.count(None) == 1
+        second_project = uuid4()
         async with sessions() as db:
-            saved = await db.get(ProjectTestJob, job.id)
+            db.add(Project(id=second_project, user_id=owner.id, name="Second claim test", status="ready"))
+            await db.commit()
+            second = await routes.submit_job(second_project, routes.SubmitTestJob(
+                request_id=uuid4(), expected_snapshot_id=snapshot_id, runner="pytest", approval="run",
+            ), owner, db)
+        claims = await asyncio.gather(worker.claim_job("claim-a"), worker.claim_job("claim-b"))
+        assert claims.count(None) == 1
+        claimed = next(value for value in claims if value is not None)
+        assert claimed in (job.id, second.id)
+        async with sessions() as db:
+            saved = await db.get(ProjectTestJob, claimed)
             assert saved.status == "running" and saved.lease_expires_at
             assert saved.worker_id in {"claim-a", "claim-b"}
-        await worker._finish(job.id, saved.worker_id, status="error", message="Test cleanup")
+        await worker._finish(claimed, saved.worker_id, status="error", message="Test cleanup")
+        assert await worker.claim_job("next") == (second.id if claimed == job.id else job.id)
     finally:
         async with engine.begin() as connection:
             await connection.execute(text("DELETE FROM users WHERE id = :id"), {"id": owner.id})
@@ -399,7 +409,9 @@ async def test_alembic_version_exists(migrated_database):
 
             revisions = result.scalars().all()
 
-            assert revisions == ["a104d0c192e7"]
+            from alembic.script import ScriptDirectory
+            scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+            assert revisions == [scripts.get_current_head()]
 
     finally:
         await engine.dispose()

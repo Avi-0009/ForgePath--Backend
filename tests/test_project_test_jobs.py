@@ -109,6 +109,7 @@ def test_foreign_job_access_is_hidden(tmp_path, monkeypatch):
                 job = await routes.submit_job(project, payload(source.snapshot_id), user, db)
             foreign = SimpleNamespace(id=uuid4())
             for operation in [
+                lambda db: routes.worker_status(project, foreign, db),
                 lambda db: routes.submit_job(project, payload(source.snapshot_id), foreign, db),
                 lambda db: routes.list_jobs(project, foreign, db, limit=25, offset=0),
                 lambda db: routes.get_job(project, job.id, foreign, db),
@@ -133,3 +134,13 @@ def test_job_contract_requires_explicit_approval():
     del data["approval"]
     with pytest.raises(ValidationError):
         routes.SubmitTestJob(**data)
+
+
+def test_worker_status_requires_authentication():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.get_db] = lambda: None
+    with TestClient(app) as client:
+        assert client.get(f"/projects/{uuid4()}/tests/worker-status").status_code == 401

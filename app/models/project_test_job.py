@@ -1,5 +1,5 @@
 """Durable, owner-scoped approvals for snapshot test execution."""
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func, text
@@ -7,6 +7,19 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+
+
+def _aware(value: datetime) -> datetime:
+    # SQLite returns naive UTC timestamps; PostgreSQL preserves the offset.
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+class TestWorkerSlot(Base):
+    """One shared execution slot. Availability describes the worker pool only."""
+    __tablename__ = "test_worker_slot"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_test_worker_single_slot"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ProjectTestJob(Base):
@@ -44,4 +57,23 @@ class ProjectTestJob(Base):
     stdout_truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     stderr_truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     error_message: Mapped[str | None] = mapped_column(String(240))
+    cleanup_blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def queue_wait_ms(self) -> int:
+        end = self.started_at or self.finished_at or datetime.now(timezone.utc)
+        elapsed = _aware(end) - _aware(self.created_at)
+        return max(0, int(elapsed.total_seconds() * 1000))
+
+    @property
+    def phase(self) -> str:
+        if self.status != "running":
+            return self.status
+        if self.cleanup_blocked_at:
+            return "cleanup_blocked"
+        if self.cancel_requested_at:
+            return "cancelling"
+        if not self.lease_expires_at or _aware(self.lease_expires_at) <= datetime.now(timezone.utc):
+            return "awaiting_recovery"
+        return "running"
 

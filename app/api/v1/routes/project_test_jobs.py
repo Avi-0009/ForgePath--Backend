@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import get_current_user
 from app.db.session import get_db
 from app.models.project import Project
-from app.models.project_test_job import ProjectTestJob
+from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
 from app.models.user import User
 from app.services.project_snapshots import SnapshotConfigurationError, SnapshotValidationError, read_snapshot_manifest
 
@@ -48,6 +48,26 @@ class TestJobResponse(BaseModel):
     stdout_truncated: bool
     stderr_truncated: bool
     error_message: str | None
+    phase: Literal["queued", "running", "cancelling", "cleanup_blocked", "awaiting_recovery",
+                   "passed", "failed", "timed_out", "error", "cancelled", "stale"]
+    queue_wait_ms: int
+
+
+class WorkerStatus(BaseModel):
+    availability: Literal["online", "offline", "unknown"]
+    last_heartbeat_at: datetime | None
+
+
+@router.get("/{project_id}/tests/worker-status", response_model=WorkerStatus)
+async def worker_status(project_id: UUID, user: Annotated[User, Depends(get_current_user)],
+                        db: Annotated[AsyncSession, Depends(get_db)]):
+    await owned_project(db, user.id, project_id)
+    last = await db.scalar(select(TestWorkerSlot.last_heartbeat_at).where(TestWorkerSlot.id == 1))
+    if last is None:
+        return WorkerStatus(availability="unknown", last_heartbeat_at=None)
+    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - last).total_seconds()
+    return WorkerStatus(availability="online" if age < 20 else "offline", last_heartbeat_at=last)
 
 
 async def owned_project(db, owner, project_id, *, lock=False):

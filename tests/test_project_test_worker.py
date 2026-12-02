@@ -31,6 +31,8 @@ async def database(tmp_path, monkeypatch):
         await connection.execute(text("CREATE TABLE users (id CHAR(32) PRIMARY KEY)"))
         await connection.run_sync(Project.__table__.create)
         await connection.run_sync(ProjectTestJob.__table__.create)
+        await connection.run_sync(worker.TestWorkerSlot.__table__.create)
+        await connection.execute(worker.TestWorkerSlot.__table__.insert().values(id=1))
         # This focused SQLite fixture does not create the PostgreSQL JSONB
         # review model, but project removal still needs its active-job guard.
         await connection.execute(text("""
@@ -100,6 +102,114 @@ def test_stale_snapshot_is_never_executed(tmp_path, monkeypatch):
             async with sessions() as db:
                 saved = await routes.get_job(project_id, queued.id, owner, db)
                 assert saved.status == "stale" and saved.finished_at
+    asyncio.run(scenario())
+
+
+def test_worker_availability_during_execution_and_after_interruption(tmp_path, monkeypatch):
+    from threading import Event
+    from contextlib import suppress
+    entered, release = Event(), Event()
+
+    def execute(**_):
+        entered.set()
+        assert release.wait(5)
+        return SimpleNamespace(status="passed", exit_code=0, duration_ms=17,
+                               stdout="", stderr="", stdout_truncated=False, stderr_truncated=False)
+
+    monkeypatch.setattr(worker, "execute_project_tests", execute)
+    monkeypatch.setattr(worker, "HEARTBEAT_SECONDS", 0.03)
+
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project, source):
+            async def status():
+                async with sessions() as db:
+                    return await routes.worker_status(project, owner, db)
+
+            assert (await status()).availability == "unknown"
+            job = await queue(sessions, owner, project, source)
+            service = asyncio.create_task(worker.run_forever())
+            try:
+                assert await asyncio.to_thread(entered.wait, 4)
+                first = await status()
+                for _ in range(100):
+                    await asyncio.sleep(0.02)
+                    latest = await status()
+                    if first.last_heartbeat_at and latest.last_heartbeat_at > first.last_heartbeat_at:
+                        break
+                    if first.last_heartbeat_at is None:
+                        first = latest
+                assert latest.availability == "online" and latest.last_heartbeat_at > first.last_heartbeat_at
+                release.set()
+                for _ in range(100):
+                    async with sessions() as db:
+                        saved = await db.get(ProjectTestJob, job.id)
+                    if saved.status == "passed":
+                        break
+                    await asyncio.sleep(0.02)
+                assert saved.status == "passed"
+            finally:
+                release.set()
+                service.cancel()
+                with suppress(asyncio.CancelledError):
+                    await service
+            async with sessions() as db:
+                slot = await db.get(worker.TestWorkerSlot, 1)
+                slot.last_heartbeat_at = worker._now() - timedelta(minutes=1)
+                await db.commit()
+            assert (await status()).availability == "offline"
+    asyncio.run(scenario())
+
+
+def test_queue_wait_stops_at_claim_or_queued_cancellation():
+    now = datetime.now(timezone.utc)
+    job = ProjectTestJob(created_at=now - timedelta(seconds=292), started_at=now, duration_ms=1297)
+    assert job.queue_wait_ms == 292000 and job.duration_ms == 1297
+    job.started_at = None
+    job.finished_at = now - timedelta(seconds=32)
+    assert job.queue_wait_ms == 260000
+    job.finished_at = None
+    assert job.queue_wait_ms >= 292000
+
+
+def test_slot_migration_preserves_existing_history():
+    import runpy
+    from pathlib import Path
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine
+
+    path = Path(__file__).resolve().parents[1] / "alembic/versions/c6a802bd9471_test_worker_slot.py"
+    migration = runpy.run_path(str(path))
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE project_test_jobs (id INTEGER PRIMARY KEY, stdout TEXT)")
+            connection.exec_driver_sql("INSERT INTO project_test_jobs VALUES (1, 'previous result')")
+            with Operations.context(MigrationContext.configure(connection)):
+                migration["upgrade"]()
+                assert connection.exec_driver_sql("SELECT * FROM test_worker_slot").one() == (1, None)
+                assert connection.exec_driver_sql("SELECT cleanup_blocked_at FROM project_test_jobs").scalar() is None
+                migration["downgrade"]()
+                assert connection.exec_driver_sql("SELECT * FROM project_test_jobs").one() == (1, "previous result")
+    finally:
+        engine.dispose()
+
+
+def test_two_projects_share_one_execution_slot(tmp_path, monkeypatch):
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project, source):
+            other = uuid4()
+            async with sessions() as db:
+                db.add(Project(id=other, user_id=owner.id, name="Second project", status="ready"))
+                await db.commit()
+            first = await queue(sessions, owner, project, source)
+            second = await queue(sessions, owner, other, source)
+            claims = await asyncio.gather(worker.claim_job("one"), worker.claim_job("two"))
+            assert claims.count(None) == 1
+            claimed = next(job for job in claims if job is not None)
+            assert claimed in (first.id, second.id)
+            await worker._finish(claimed, ["one", "two"][claims.index(claimed)], status="error")
+            assert await worker.claim_job("three") == (second.id if claimed == first.id else first.id)
     asyncio.run(scenario())
 
 
@@ -238,4 +348,5 @@ def test_expired_lease_stays_running_if_cleanup_cannot_be_verified(tmp_path, mon
             async with sessions() as db:
                 saved = await routes.get_job(project_id, queued.id, owner, db)
                 assert saved.status == "running" and saved.finished_at is None
+                assert saved.phase == "cleanup_blocked"
     asyncio.run(scenario())

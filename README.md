@@ -299,6 +299,7 @@ retained as `stale` and require a fresh approval before execution.
   `approval: "run"`. Reuse the same request ID when retrying an uncertain response.
 - `GET /api/v1/projects/{id}/tests/jobs`: owned history, with `limit` (1–100) and `offset`.
 - `GET /api/v1/projects/{id}/tests/jobs/{job_id}`: owned status.
+- `GET /api/v1/projects/{id}/tests/worker-status` returns worker availability and the most recent heartbeat to the authenticated project owner. The worker writes a heartbeat every five seconds, including while executing a job. A heartbeat expires after 20 seconds. Before the first report, availability is unknown.
 - `POST /api/v1/projects/{id}/tests/jobs/{job_id}/cancel`: cancel a queued job or
   request termination of a running sandbox. A running job stays `running` until
   the worker confirms sandbox cleanup and saves its terminal state.
@@ -310,6 +311,8 @@ active snapshot ID/hash and source integrity before executing. It keeps a
 30-second renewable lease, stores at most 64 KiB per output stream, and marks
 abandoned runs as errors only after verifying container removal. Retrying an
 abandoned job requires a new explicit approval.
+
+TL01 migration `c6a802bd9471` seeds one shared worker slot. Claims lock this row until the capacity check and job transition commit. Queued jobs may wait longer than the execution timeout. The API reports queue wait separately from the runner's measured duration. An expired lease waits for recovery. If cleanup is blocked, restore the worker's access to the same Docker engine and allow recovery to verify removal. Keep old workers stopped when deploying the new claim protocol.
 
 Run focused checks in the activated backend environment:
 

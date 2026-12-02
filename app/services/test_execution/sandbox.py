@@ -351,6 +351,13 @@ def _run_prepared_snapshot(
         ),
     ]
 
+    # Staging and archiving can outlive a lease. Recheck it and cancellation
+    # immediately before launching Docker, even for a very short command.
+    if heartbeat:
+        heartbeat()
+        if should_cancel and should_cancel():
+            return SandboxResult(None, False, "", "", False, False, cancelled=True)
+
     try:
         proc = subprocess.Popen(
             command,
