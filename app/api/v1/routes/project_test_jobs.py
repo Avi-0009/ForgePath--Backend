@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +18,7 @@ from app.models.user import User
 from app.services.project_snapshots import SnapshotConfigurationError, SnapshotValidationError, read_snapshot_manifest
 
 from app.services.test_execution.candidate import CandidateChanged, CandidateIdentity, resolve_candidate
+from app.services.test_execution.evidence import PatchEvidence, build_evidence, latest_matching_attempt
 
 router = APIRouter(prefix="/projects", tags=["Project Test Jobs"])
 
@@ -101,6 +102,33 @@ async def current_manifest(owner, project_id):
         return await asyncio.to_thread(read_snapshot_manifest, owner, project_id)
     except (SnapshotConfigurationError, SnapshotValidationError, OSError, ValueError, KeyError):
         raise HTTPException(503, "Private project snapshot storage is unavailable.") from None
+
+
+@router.get("/{project_id}/tests/patch-evidence", response_model=PatchEvidence)
+async def get_patch_evidence(
+    project_id: UUID, user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)], response: Response,
+    snapshot_id: UUID, task_id: UUID,
+    relative_path: Annotated[str, Query(min_length=1, max_length=1024)],
+    snapshot_sha256: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+    original_sha256: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+    proposed_sha256: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+):
+    response.headers["Cache-Control"] = "no-store"
+    project = await owned_project(db, user.id, project_id)
+    if project.status != "ready":
+        raise HTTPException(409, "Project is not ready for candidate evidence.")
+    identity = CandidateIdentity(task_id=task_id, relative_path=relative_path,
+        snapshot_sha256=snapshot_sha256, original_sha256=original_sha256, proposed_sha256=proposed_sha256)
+    # Read only the latest owner-scoped exact attempt; revalidate the currently
+    # eligible proposal after reading history so stale identities fail closed.
+    attempt = await latest_matching_attempt(db, user.id, project_id, snapshot_id, identity)
+    try:
+        await resolve_candidate(db, user.id, project_id, snapshot_id, identity)
+    except CandidateChanged:
+        raise HTTPException(409, "The selected patch or snapshot is no longer eligible or intact. Refresh the proposal.",
+                            headers={"Cache-Control": "no-store"}) from None
+    return build_evidence(project_id, snapshot_id, identity, attempt)
 
 
 @router.post("/{project_id}/tests/jobs", response_model=TestJobResponse, status_code=202)

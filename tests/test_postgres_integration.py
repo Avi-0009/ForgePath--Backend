@@ -1165,6 +1165,25 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
         request = jobs.SubmitTestJob(execution_target="proposed_patch", candidate=identity,
             request_id=uuid4(), expected_snapshot_id=manifest.snapshot_id, runner="pytest", approval="run")
         actor = SimpleNamespace(id=owner.id)
+        from fastapi import Response
+        from datetime import datetime, timedelta, timezone
+
+        async def evidence(db, candidate=identity, selected_snapshot=manifest.snapshot_id, who=actor, selected_project=project):
+            response = Response()
+            result = await jobs.get_patch_evidence(selected_project, who, db, response,
+                selected_snapshot, **candidate.model_dump())
+            assert response.headers["Cache-Control"] == "no-store"
+            return result
+
+        async with sessions() as db:
+            empty = await evidence(db)
+            assert empty.state == "not_tested" and empty.latest_attempt is None
+            with pytest.raises(HTTPException) as exc:
+                await evidence(db, who=SimpleNamespace(id=foreign.id))
+            assert exc.value.status_code == 404
+            with pytest.raises(HTTPException) as exc:
+                await evidence(db, selected_project=other)
+            assert exc.value.status_code == 409
         for forged in (identity.model_copy(update={"task_id": invalid[0].id}),
                        identity.model_copy(update={"task_id": invalid[-1].id}),
                        identity.model_copy(update={"proposed_sha256": "0" * 64}),
@@ -1180,6 +1199,9 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
         async with sessions() as db:
             queued = await jobs.submit_job(project, request, actor, db)
             assert queued.execution_target == "proposed_patch" and queued.candidate == identity.model_dump()
+        async with sessions() as db:
+            pending = await evidence(db)
+            assert pending.state == "pending" and pending.latest_attempt.id == queued.id
         async with sessions() as db:
             assert (await jobs.submit_job(project, request, actor, db)).id == queued.id
             with pytest.raises(HTTPException) as exc:
@@ -1201,16 +1223,82 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             assert result.status == "passed" and result.candidate == identity.model_dump()
             assert jobs.TestJobResponse.model_validate(result).candidate == identity
             assert (await db.get(ProjectReviewTask, ready.id)).patch_status == "ready"
+            passed = await evidence(db)
+            assert passed.state == "passed" and passed.latest_attempt.id == queued.id
+            assert passed.candidate == identity and passed.snapshot_id == manifest.snapshot_id
+            # Another eligible task on the same snapshot has no matching evidence.
+            empty = await evidence(db, identity.model_copy(update={"task_id": approved.id}))
+            assert empty.state == "not_tested"
+            for changed in ({"original_sha256": "0" * 64}, {"proposed_sha256": "0" * 64},
+                            {"snapshot_sha256": "0" * 64}, {"relative_path": "other.py"}):
+                with pytest.raises(HTTPException) as exc:
+                    await evidence(db, identity.model_copy(update=changed))
+                assert exc.value.status_code == 409
+        # Newer unrelated terminal rows must not hide the exact matching attempt.
+        now = datetime.now(timezone.utc) + timedelta(seconds=30)
+        def unrelated(**changes):
+            return ProjectTestJob(**{**dict(user_id=owner.id, project_id=project, request_id=uuid4(),
+                snapshot_id=manifest.snapshot_id, snapshot_sha256=manifest.sha256, runner="pytest",
+                timeout_seconds=120, status="passed", created_at=now, started_at=now, finished_at=now,
+                worker_id="other-worker", exit_code=0, duration_ms=1, execution_target="proposed_patch",
+                candidate_claimed=True, candidate_task_id=ready.id, candidate_relative_path=identity.relative_path,
+                candidate_original_sha256=identity.original_sha256,
+                candidate_proposed_sha256=identity.proposed_sha256), **changes})
+        async with sessions.begin() as db:
+            db.add_all([
+                unrelated(candidate_proposed_sha256="0" * 64),
+                unrelated(candidate_original_sha256="0" * 64),
+                unrelated(snapshot_id=uuid4()), unrelated(snapshot_sha256="0" * 64),
+                unrelated(candidate_task_id=approved.id), unrelated(candidate_relative_path="other.py"),
+                unrelated(project_id=other), unrelated(user_id=foreign.id, project_id=foreign_project),
+                unrelated(execution_target="saved_snapshot", candidate_claimed=False, candidate_task_id=None,
+                          candidate_relative_path=None, candidate_original_sha256=None, candidate_proposed_sha256=None),
+            ])
+        async with sessions() as db:
+            assert (await evidence(db)).latest_attempt.id == queued.id
+        # Regeneration of the same task with a different valid hash starts untested.
+        replacement = _build_patch_response("sample.py", source, hashlib.sha256(source.encode()).hexdigest(),
+            _PatchProposal(summary="Alternative", proposed_code="value = 5\n")).model_dump(mode="json")
+        async with sessions.begin() as db:
+            (await db.get(ProjectReviewTask, ready.id)).patch = replacement
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await evidence(db)
+            assert exc.value.status_code == 409
+            assert (await evidence(db, identity.model_copy(update={"proposed_sha256": replacement["proposed_sha256"]}))).state == "not_tested"
+        async with sessions.begin() as db:
+            (await db.get(ProjectReviewTask, ready.id)).patch = patch
+        assert tree() == before
+        # A second execution of the exact same proposal returns a failed runner result.
+        async with sessions() as db:
+            failed_job = await jobs.submit_job(project, request.model_copy(update={"request_id": uuid4()}), actor, db)
+        def execute_failure(*, snapshot, **_):
+            assert (snapshot / "sample.py").read_text() == "value = 2\n"
+            return sandbox.SandboxResult(1, False, "candidate failed", "", False, False)
+        monkeypatch.setattr(sandbox, "_run_prepared_snapshot", execute_failure)
+        assert await worker.process_once("tl04-test-worker")
+        async with sessions() as db:
+            failed = await evidence(db)
+            assert failed.state == "failed" and failed.latest_attempt.id == failed_job.id
+            assert failed.latest_attempt.exit_code == 1
         assert tree() == before
         # A rejected proposal after queuing fails closed instead of running the saved snapshot.
         async with sessions() as db:
             second = await jobs.submit_job(project, request.model_copy(update={"request_id": uuid4()}), actor, db)
+        async with sessions() as db:
+            newest = await evidence(db)
+            assert newest.state == "pending" and newest.latest_attempt.id == second.id
         async with sessions.begin() as db:
             (await db.get(ProjectReviewTask, ready.id)).patch_status = "rejected"
         monkeypatch.setattr(sandbox, "_run_prepared_snapshot", lambda **_: pytest.fail("rejected proposal executed"))
         assert await worker.process_once("tl03-test-worker")
         async with sessions() as db:
             assert (await jobs.get_job(project, second.id, actor, db)).status == "stale"
+            with pytest.raises(HTTPException) as exc:
+                await evidence(db)
+            assert exc.value.status_code == 409
+            # History is not deleted by revocation.
+            assert (await jobs.get_job(project, queued.id, actor, db)).status == "passed"
         assert tree() == before
         # A superseded snapshot no longer exposes either proposal.
         snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[
@@ -1218,5 +1306,8 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
         async with sessions() as db:
             page = await routes.list_test_patch_candidates(project, SimpleNamespace(id=owner.id), db, limit=10)
             assert page.items == [] and page.snapshot_id != manifest.snapshot_id
+            with pytest.raises(HTTPException) as exc:
+                await evidence(db, identity.model_copy(update={"task_id": approved.id}))
+            assert exc.value.status_code == 409
     finally:
         await engine.dispose()
