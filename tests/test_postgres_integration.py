@@ -1196,6 +1196,28 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             with pytest.raises(HTTPException) as exc:
                 await jobs.submit_job(project, request, SimpleNamespace(id=foreign.id), db)
             assert exc.value.status_code == 404
+        # TL05: seed the actual saved-snapshot baseline and distractors with
+        # incompatible identity. The existing worker will execute the candidate.
+        baseline_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+        baseline_output = "= short test summary info =\nFAILED sample.py::test_value - AssertionError: assert 1 == 2\n1 failed, 2 passed in 0.1s\n"
+        def baseline_row(**changes):
+            return ProjectTestJob(**{**dict(id=uuid4(), user_id=owner.id, project_id=project,
+                request_id=uuid4(), snapshot_id=manifest.snapshot_id, snapshot_sha256=manifest.sha256,
+                runner="pytest", timeout_seconds=120, execution_target="saved_snapshot",
+                status="failed", worker_id="baseline-worker", exit_code=1, duration_ms=100,
+                created_at=baseline_time, started_at=baseline_time, finished_at=baseline_time,
+                stdout=baseline_output), **changes})
+        baseline_job = baseline_row()
+        later = baseline_time + timedelta(seconds=10)
+        async with sessions.begin() as db:
+            db.add_all([baseline_job,
+                baseline_row(created_at=later, snapshot_sha256="0" * 64),
+                baseline_row(created_at=later, snapshot_id=uuid4()),
+                baseline_row(created_at=later, runner="npm"),
+                baseline_row(created_at=later, timeout_seconds=60),
+                baseline_row(created_at=later, project_id=other),
+                baseline_row(created_at=later, user_id=foreign.id, project_id=foreign_project),
+            ])
         async with sessions() as db:
             queued = await jobs.submit_job(project, request, actor, db)
             assert queued.execution_target == "proposed_patch" and queued.candidate == identity.model_dump()
@@ -1215,7 +1237,7 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
         monkeypatch.setattr(worker, "SessionLocal", sessions)
         def execute_copy(*, snapshot, **_):
             assert (snapshot / "sample.py").read_text() == "value = 2\n"
-            return sandbox.SandboxResult(0, False, "candidate passed", "", False, False)
+            return sandbox.SandboxResult(0, False, "3 passed in 0.1s\n", "", False, False)
         monkeypatch.setattr(sandbox, "_run_prepared_snapshot", execute_copy)
         assert await worker.process_once("tl03-test-worker")
         async with sessions() as db:
@@ -1226,6 +1248,23 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             passed = await evidence(db)
             assert passed.state == "passed" and passed.latest_attempt.id == queued.id
             assert passed.candidate == identity and passed.snapshot_id == manifest.snapshot_id
+            response = Response()
+            analysis = await jobs.get_job_analysis(project, queued.id, actor, db, response)
+            assert response.headers["Cache-Control"] == "no-store"
+            assert analysis.report.summary.counts.passed == 3
+            assert analysis.comparison.state == "compared"
+            assert analysis.comparison.baseline.job_id == baseline_job.id
+            assert analysis.comparison.delta.failed == -1 and analysis.comparison.delta.passed == 1
+            assert analysis.comparison.resolved == ["sample.py::test_value"]
+            assert not analysis.comparison.introduced
+            original = await jobs.get_job_analysis(project, baseline_job.id, actor, db, Response())
+            assert original.comparison is None and original.report.summary.counts.failed == 1
+            with pytest.raises(HTTPException) as exc:
+                await jobs.get_job_analysis(project, queued.id, SimpleNamespace(id=foreign.id), db, Response())
+            assert exc.value.status_code == 404
+            with pytest.raises(HTTPException) as exc:
+                await jobs.get_job_analysis(other, queued.id, actor, db, Response())
+            assert exc.value.status_code == 404
             # Another eligible task on the same snapshot has no matching evidence.
             empty = await evidence(db, identity.model_copy(update={"task_id": approved.id}))
             assert empty.state == "not_tested"
@@ -1256,6 +1295,10 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             ])
         async with sessions() as db:
             assert (await evidence(db)).latest_attempt.id == queued.id
+            # The newer saved-snapshot distractor cannot retroactively replace
+            # the baseline of a historical candidate.
+            analysis = await jobs.get_job_analysis(project, queued.id, actor, db, Response())
+            assert analysis.comparison.baseline.job_id == baseline_job.id
         # Regeneration of the same task with a different valid hash starts untested.
         replacement = _build_patch_response("sample.py", source, hashlib.sha256(source.encode()).hexdigest(),
             _PatchProposal(summary="Alternative", proposed_code="value = 5\n")).model_dump(mode="json")
@@ -1299,6 +1342,8 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             assert exc.value.status_code == 409
             # History is not deleted by revocation.
             assert (await jobs.get_job(project, queued.id, actor, db)).status == "passed"
+            historical = await jobs.get_job_analysis(project, queued.id, actor, db, Response())
+            assert historical.comparison.baseline.job_id == baseline_job.id
         assert tree() == before
         # A superseded snapshot no longer exposes either proposal.
         snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[

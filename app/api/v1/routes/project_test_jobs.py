@@ -19,6 +19,7 @@ from app.services.project_snapshots import SnapshotConfigurationError, SnapshotV
 
 from app.services.test_execution.candidate import CandidateChanged, CandidateIdentity, resolve_candidate
 from app.services.test_execution.evidence import PatchEvidence, build_evidence, latest_matching_attempt
+from app.services.test_execution.result_analysis import JobAnalysis, build_analysis
 
 router = APIRouter(prefix="/projects", tags=["Project Test Jobs"])
 
@@ -204,6 +205,28 @@ async def get_job(project_id: UUID, job_id: UUID, user: Annotated[User, Depends(
     if job is None:
         raise HTTPException(404, "Test job not found.")
     return job
+
+
+@router.get("/{project_id}/tests/jobs/{job_id}/analysis", response_model=JobAnalysis)
+async def get_job_analysis(project_id: UUID, job_id: UUID,
+                           user: Annotated[User, Depends(get_current_user)],
+                           db: Annotated[AsyncSession, Depends(get_db)], response: Response):
+    """Read historical output, never execute or modify a job or proposal."""
+    response.headers["Cache-Control"] = "no-store"
+    job = await get_job(project_id, job_id, user, db)
+    baseline = None
+    if job.execution_target == "proposed_patch":
+        # Do not substitute a later run, a different proposal, or a prior passing
+        # run when the most recent matching prior attempt was inconclusive.
+        baseline = (await db.scalars(owned_jobs(user.id, project_id).where(
+            ProjectTestJob.execution_target == "saved_snapshot",
+            ProjectTestJob.snapshot_id == job.snapshot_id,
+            ProjectTestJob.snapshot_sha256 == job.snapshot_sha256,
+            ProjectTestJob.runner == job.runner,
+            ProjectTestJob.timeout_seconds == job.timeout_seconds,
+            ProjectTestJob.created_at < job.created_at,
+        ).order_by(ProjectTestJob.created_at.desc(), ProjectTestJob.id.desc()).limit(1))).one_or_none()
+    return build_analysis(job, baseline)
 
 
 @router.post("/{project_id}/tests/jobs/{job_id}/cancel", response_model=TestJobResponse)
