@@ -22,6 +22,7 @@ router = APIRouter(prefix="/projects", tags=["Project Test Jobs"])
 
 class SubmitTestJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    execution_target: Literal["saved_snapshot"] = "saved_snapshot"
     request_id: UUID
     expected_snapshot_id: UUID
     runner: Literal["pytest", "npm", "go"]
@@ -31,6 +32,7 @@ class SubmitTestJob(BaseModel):
 
 class TestJobResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    execution_target: Literal["saved_snapshot"] = "saved_snapshot"
     id: UUID
     project_id: UUID
     snapshot_id: UUID

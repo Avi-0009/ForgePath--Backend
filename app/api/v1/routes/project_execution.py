@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 class ProjectTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    execution_target: Literal["saved_snapshot"] = "saved_snapshot"
     expected_snapshot_id: UUID
     runner: Literal["pytest", "npm", "go"]
     timeout_seconds: int = Field(default=120, ge=1, le=600)
@@ -38,6 +39,7 @@ class ProjectTestRequest(BaseModel):
 
 
 class ProjectTestResponse(BaseModel):
+    execution_target: Literal["saved_snapshot"] = "saved_snapshot"
     execution_id: UUID
     project_id: UUID
     snapshot_id: UUID

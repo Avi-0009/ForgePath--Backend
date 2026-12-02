@@ -1059,3 +1059,106 @@ async def test_snapshot_publication_transaction_and_upload_locks(migrated_databa
         async with engine.begin() as connection:
             await connection.execute(text("DELETE FROM users WHERE id=:owner"), {"owner": owner.id})
         await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_database, monkeypatch, tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.api.v1.routes import project_review_tasks as routes
+    from app.models.project import Project
+    from app.models.project_review import ProjectReview
+    from app.models.project_review_task import ProjectReviewTask
+    from app.services import project_snapshots as snapshots
+    from app.services.code_patch import _PatchProposal, _build_patch_response
+    from app.schemas.task_planning import TaskPlanningResponse
+
+    root = tmp_path / "private"
+    monkeypatch.setattr(snapshots.settings, "project_snapshot_directory", str(root))
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    def make_test_user():
+        values = _user_values()
+        return User(
+            id=values["id"],
+            full_name=values["name"],
+            username=values["username"],
+            email=values["email"],
+            password_hash=values["password"],
+        )
+
+    owner, foreign = make_test_user(), make_test_user()
+    project, other, foreign_project = uuid4(), uuid4(), uuid4()
+    source = "value = 1\n"
+    manifest = snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[
+        snapshots.SourceFile(relative_path="sample.py", content=source)]))
+    patch = _build_patch_response("sample.py", source, hashlib.sha256(source.encode()).hexdigest(),
+        _PatchProposal(summary="Update value", proposed_code="value = 2\n")).model_dump(mode="json")
+    plan = TaskPlanningResponse(workspace_root="private-project-snapshot", task_summary="Fix value",
+        objective="Update the value", complexity="low", steps=[dict(step_number=1, title="Fix value",
+        description="Update sample.py", acceptance_criteria=["Value is updated"])]).model_dump(mode="json")
+    review, other_review, foreign_review = uuid4(), uuid4(), uuid4()
+    index = 0
+    def task(**changes):
+        nonlocal index
+        index += 1
+        return ProjectReviewTask(**{**dict(id=uuid4(), user_id=owner.id, project_id=project,
+            review_id=review, snapshot_id=manifest.snapshot_id, finding_index=index, title="Fix value",
+            path="sample.py", severity="medium", evidence="value = 1", explanation="Update value",
+            status="approved", planning_status="ready", plan=plan, plan_decision="approved",
+            patch_status="ready", patch=patch), **changes})
+    ready, approved = task(), task(patch_status="approved")
+    invalid = [task(patch_status="rejected"), task(patch_status="applied"), task(patch_status="failed"),
+        task(snapshot_id=uuid4()), task(patch={**patch, "proposed_sha256": "0" * 64}),
+        task(path="../sample.py"), task(plan={"plan_id": str(uuid4())}), task(plan_decision="pending"),
+        task(project_id=other, review_id=other_review),
+        task(user_id=foreign.id, project_id=foreign_project, review_id=foreign_review)]
+    try:
+        async with sessions.begin() as db:
+            db.add_all([owner, foreign])
+            await db.flush()
+            db.add_all([Project(id=project, user_id=owner.id, name="Candidate test", status="ready"),
+                Project(id=other, user_id=owner.id, name="Other project", status="ready"),
+                Project(id=foreign_project, user_id=foreign.id, name="Foreign project", status="ready")])
+            await db.flush()
+            db.add_all([ProjectReview(id=review, user_id=owner.id, project_id=project, snapshot_id=manifest.snapshot_id, status="completed"),
+                ProjectReview(id=other_review, user_id=owner.id, project_id=other, snapshot_id=manifest.snapshot_id, status="completed"),
+                ProjectReview(id=foreign_review, user_id=foreign.id, project_id=foreign_project, snapshot_id=manifest.snapshot_id, status="completed")])
+            await db.flush()
+            db.add_all([ready, approved, *invalid])
+        def tree():
+            return {p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
+        before = tree()
+        seen, after = [], None
+        for _ in range(20):
+            async with sessions() as db:
+                page = await routes.list_test_patch_candidates(project, SimpleNamespace(id=owner.id), db, after=after, limit=2)
+            assert page.project_id == project and page.snapshot_id == manifest.snapshot_id
+            assert page.snapshot_sha256 == manifest.sha256
+            for item in page.items:
+                assert item.original_sha256 == patch["original_sha256"]
+                assert item.proposed_sha256 == patch["proposed_sha256"]
+                assert "proposed_code" not in item.model_dump() and "diff" not in item.model_dump()
+                seen.append(item.task_id)
+            if page.next_after is None:
+                break
+            assert page.next_after != after
+            after = page.next_after
+        else:
+            pytest.fail("Candidate pagination did not terminate")
+        assert set(seen) == {ready.id, approved.id} and len(seen) == 2
+        assert tree() == before
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await routes.list_test_patch_candidates(project, SimpleNamespace(id=foreign.id), db, limit=10)
+            assert exc.value.status_code == 404
+        # A superseded snapshot no longer exposes either proposal.
+        snapshots.store_snapshot(owner.id, project, snapshots.SourceSnapshot(files=[
+            snapshots.SourceFile(relative_path="sample.py", content="value = 3\n")]))
+        async with sessions() as db:
+            page = await routes.list_test_patch_candidates(project, SimpleNamespace(id=owner.id), db, limit=10)
+            assert page.items == [] and page.snapshot_id != manifest.snapshot_id
+    finally:
+        await engine.dispose()

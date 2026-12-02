@@ -49,12 +49,14 @@ from app.services.code_patch import (
     CodePatchError,
     StaleSourceFileError,
     generate_snapshot_code_patch,
+    verified_candidate_patch,
 )
 from app.services.task_planning.planner import (
     TaskPlanningError,
     generate_snapshot_task_plan,
 )
 from app.services.workspace import LANGUAGE_BY_EXTENSION
+from app.services.snapshot_publication import PublicationError
 
 
 router = APIRouter(
@@ -790,6 +792,73 @@ async def decide_project_review_task_patch(
     await db.commit()
     await db.refresh(task)
     return task
+
+
+class TestPatchCandidate(BaseModel):
+    task_id: UUID
+    title: str
+    relative_path: str
+    original_sha256: str
+    proposed_sha256: str
+    patch_status: Literal["ready", "approved"]
+
+
+class TestPatchCandidatePage(BaseModel):
+    project_id: UUID
+    snapshot_id: UUID
+    snapshot_sha256: str
+    items: list[TestPatchCandidate]
+    next_after: UUID | None
+
+
+@router.get("/{project_id}/tests/patch-candidates", response_model=TestPatchCandidatePage)
+async def list_test_patch_candidates(
+    project_id: UUID, user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)], after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=25)] = 10,
+):
+    _require_ready_project(await _owned_project(db, user.id, project_id))
+    try:
+        manifest = await asyncio.to_thread(read_snapshot_manifest, user.id, project_id, read_only=True)
+        if manifest is None:
+            raise HTTPException(409, "No active project snapshot.")
+        task = ProjectReviewTask
+        query = select(task).join(ProjectReview, ProjectReview.id == task.review_id).where(
+            task.user_id == user.id, task.project_id == project_id, task.snapshot_id == manifest.snapshot_id,
+            ProjectReview.user_id == user.id, ProjectReview.project_id == project_id,
+            ProjectReview.snapshot_id == manifest.snapshot_id, task.status == "approved",
+            task.planning_status == "ready", task.plan_decision == "approved",
+            task.patch_status.in_(("ready", "approved")), task.patch_error.is_(None), task.patch_token.is_(None),
+            task.applied_snapshot_id.is_(None), task.applied_at.is_(None),
+        )
+        if after is not None:
+            query = query.where(task.id > after)
+        rows = (await db.scalars(query.order_by(task.id).limit(limit + 1))).all()
+        items = []
+        if rows:
+            sources = dict(await asyncio.to_thread(
+                read_snapshot_sources, user.id, project_id, manifest.snapshot_id, read_only=True,
+            ))
+            for row in rows[:limit]:
+                if row.path not in sources or not isinstance(row.plan, dict) or not row.plan.get("plan_id"):
+                    continue
+                try:
+                    TaskPlanningResponse.model_validate(row.plan)
+                except ValueError:
+                    continue
+                patch = await asyncio.to_thread(verified_candidate_patch, row.path, sources[row.path], row.patch)
+                if patch:
+                    items.append(TestPatchCandidate(task_id=row.id, title=row.title, relative_path=row.path,
+                        original_sha256=patch.original_sha256, proposed_sha256=patch.proposed_sha256,
+                        patch_status=row.patch_status))
+        if await asyncio.to_thread(read_snapshot_manifest, user.id, project_id, read_only=True) != manifest:
+            raise HTTPException(409, "Snapshot changed during discovery. Refresh the candidates.")
+    except (PublicationError, ValueError, KeyError):
+        raise HTTPException(409, "Snapshot integrity could not be verified. Refresh the project.") from None
+    except (SnapshotConfigurationError, OSError):
+        raise HTTPException(503, "Private snapshot storage is unavailable.") from None
+    return TestPatchCandidatePage(project_id=project_id, snapshot_id=manifest.snapshot_id,
+        snapshot_sha256=manifest.sha256, items=items, next_after=rows[limit - 1].id if len(rows) > limit else None)
 
 
 async def _verified_approved_patch(

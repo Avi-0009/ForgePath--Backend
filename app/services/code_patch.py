@@ -184,6 +184,21 @@ def _build_patch_response(
     )
 
 
+def verified_candidate_patch(path: str, source: str, stored: object) -> CodePatchResponse | None:
+    """Reconstruct the persisted proposal from verified source without AI or I/O."""
+    if not isinstance(stored, dict) or len(source) > MAX_PATCH_INPUT_CHARACTERS:
+        return None
+    if set(stored) != set(CodePatchResponse.model_fields):
+        return None
+    try:
+        patch = CodePatchResponse.model_validate(stored, strict=True)
+        proposal = _PatchProposal(summary=patch.summary, proposed_code=patch.proposed_code)
+        rebuilt = _build_patch_response(path, source, hashlib.sha256(source.encode()).hexdigest(), proposal)
+    except (CodePatchError, ValueError):
+        return None
+    return rebuilt if rebuilt == patch else None
+
+
 async def generate_code_patch(
     request: CodePatchRequest,
     *,

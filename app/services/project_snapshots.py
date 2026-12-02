@@ -248,7 +248,7 @@ def _validated_manifest(data: object, expected_snapshot_id: UUID) -> SnapshotMan
     )
 
 
-def _storage_root() -> Path:
+def _storage_root(*, read_only: bool = False) -> Path:
     configured = settings.project_snapshot_directory
     if not configured or not Path(configured).is_absolute():
         raise SnapshotConfigurationError("PROJECT_SNAPSHOT_DIRECTORY must be an absolute private path")
@@ -256,7 +256,8 @@ def _storage_root() -> Path:
     try:
         if path.is_symlink() or (getattr(path, "is_junction", None) and path.is_junction()):
             raise SnapshotConfigurationError("Snapshot storage cannot be a symlink or junction")
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not read_only:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
         resolved = path.resolve(strict=True)
         if resolved != path.absolute() or not resolved.is_dir():
             raise SnapshotConfigurationError("Unsafe snapshot storage root")
@@ -264,7 +265,8 @@ def _storage_root() -> Path:
             # Named Docker volumes can preserve permissions from an older
             # image. Tightening an owned storage directory is safe and keeps
             # an otherwise valid private volume usable after an upgrade.
-            resolved.chmod(0o700)
+            if not read_only:
+                resolved.chmod(0o700)
             if resolved.stat().st_mode & 0o077:
                 raise SnapshotConfigurationError(
                     "Snapshot storage must not be accessible by group or others"
@@ -274,8 +276,8 @@ def _storage_root() -> Path:
         raise SnapshotConfigurationError("Snapshot storage is unavailable") from exc
 
 
-def _project_directory(user_id: UUID, project_id: UUID) -> Path:
-    return _storage_root() / str(user_id) / str(project_id)
+def _project_directory(user_id: UUID, project_id: UUID, *, read_only: bool = False) -> Path:
+    return _storage_root(read_only=read_only) / str(user_id) / str(project_id)
 
 
 def list_project_snapshot_ids(user_id: UUID, project_id: UUID) -> set[UUID]:
@@ -385,8 +387,8 @@ def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) ->
     return manifest
 
 
-def read_snapshot_manifest(user_id: UUID, project_id: UUID) -> SnapshotManifest | None:
-    project_directory = _project_directory(user_id, project_id)
+def read_snapshot_manifest(user_id: UUID, project_id: UUID, *, read_only: bool = False) -> SnapshotManifest | None:
+    project_directory = _project_directory(user_id, project_id, read_only=read_only)
     pointer = project_directory / "CURRENT"
     for directory in (project_directory.parent, project_directory):
         if directory.is_symlink() or (getattr(directory, "is_junction", None) and directory.is_junction()):
@@ -421,10 +423,10 @@ def read_snapshot_manifest(user_id: UUID, project_id: UUID) -> SnapshotManifest 
 
 
 def read_snapshot_sources(
-    user_id: UUID, project_id: UUID, snapshot_id: UUID,
+    user_id: UUID, project_id: UUID, snapshot_id: UUID, *, read_only: bool = False,
 ) -> list[tuple[str, str]]:
     """Read a pinned immutable snapshot; refuse links and changed contents."""
-    root = _project_directory(user_id, project_id) / str(snapshot_id)
+    root = _project_directory(user_id, project_id, read_only=read_only) / str(snapshot_id)
     if (
         root.is_symlink()
         or (getattr(root, "is_junction", None) and root.is_junction())
