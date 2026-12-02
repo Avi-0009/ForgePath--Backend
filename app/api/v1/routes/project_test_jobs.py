@@ -10,7 +10,16 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, get_current_user_with_usage_context
+from app.core.ai_provider import AIProviderError, generate_completion
+from app.core.ai_usage_context import ai_usage_context
+from app.services.platform_quota import PlatformQuotaError
+from app.services.test_execution.failure_investigation import (
+    INSTRUCTIONS as INVESTIGATION_INSTRUCTIONS, InvestigationPreview, InvestigationRequest,
+    InvestigationResult, InvestigationSelection, InvestigationUnavailable,
+    canonical_context, validate_diagnosis,
+)
+from app.services.test_execution.investigation_loader import load_investigation
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
@@ -227,6 +236,53 @@ async def get_job_analysis(project_id: UUID, job_id: UUID,
             ProjectTestJob.created_at < job.created_at,
         ).order_by(ProjectTestJob.created_at.desc(), ProjectTestJob.id.desc()).limit(1))).one_or_none()
     return build_analysis(job, baseline)
+
+
+@router.post("/{project_id}/tests/jobs/{job_id}/investigation-preview", response_model=InvestigationPreview)
+async def preview_test_investigation(project_id: UUID, job_id: UUID, payload: InvestigationSelection,
+    user: Annotated[User, Depends(get_current_user)], db: Annotated[AsyncSession, Depends(get_db)], response: Response):
+    """Prepare source excerpts for explicit consent; no AI or job changes."""
+    response.headers["Cache-Control"] = "no-store"
+    return await load_investigation(db, user.id, project_id, job_id, payload)
+
+
+@router.post("/{project_id}/tests/jobs/{job_id}/investigation", response_model=InvestigationResult)
+async def investigate_test_failure(project_id: UUID, job_id: UUID, payload: InvestigationRequest,
+    user: Annotated[User, Depends(get_current_user_with_usage_context)],
+    db: Annotated[AsyncSession, Depends(get_db)], response: Response):
+    """One explicitly authorized AI request; no execution, patch or approval writes."""
+    response.headers["Cache-Control"] = "no-store"
+    owner = user.id
+    selection = InvestigationSelection(failure_name=payload.failure_name, additional_paths=payload.additional_paths)
+    preview = await load_investigation(db, owner, project_id, job_id, selection)
+    if preview.context_sha256 != payload.context_sha256:
+        raise HTTPException(409, "Investigation context changed. Preview it again before authorizing AI.")
+    # Release the read transaction before waiting for the provider. Preserve only
+    # immutable request-scoped data; AI configuration and usage attribution use contextvars.
+    await db.rollback()
+    try:
+        with ai_usage_context(operation="test_failure_investigation"):
+            completion = await generate_completion(instructions=INVESTIGATION_INSTRUCTIONS,
+                prompt=canonical_context(preview.context), max_output_tokens=2000)
+    except PlatformQuotaError:
+        raise
+    except AIProviderError:
+        raise HTTPException(502, "The configured AI provider could not complete this investigation. No fallback was requested.") from None
+    except Exception:
+        raise HTTPException(502, "The AI investigation failed. Check provider configuration before authorizing another attempt.") from None
+    try:
+        diagnosis = validate_diagnosis(completion.text, preview.context)
+    except InvestigationUnavailable as exc:
+        raise HTTPException(502, str(exc)) from None
+    # Re-resolve in a fresh transaction; do not display a result for an obsolete
+    # proposal. The provider request may already have consumed quota or incurred charges.
+    current = await load_investigation(db, owner, project_id, job_id, selection)
+    if current.context_sha256 != preview.context_sha256:
+        raise HTTPException(409, "Investigation context changed during AI execution. Preview again; charges may have applied.")
+    return InvestigationResult(context_sha256=preview.context_sha256, project_id=project_id,
+        job_id=job_id, snapshot_id=preview.context.snapshot_id, failure_name=payload.failure_name,
+        provider=completion.provider, model_id=completion.model_id, api_model=completion.api_model,
+        diagnosis=diagnosis)
 
 
 @router.post("/{project_id}/tests/jobs/{job_id}/cancel", response_model=TestJobResponse)

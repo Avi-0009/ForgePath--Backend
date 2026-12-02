@@ -1317,13 +1317,68 @@ async def test_tl02_candidate_discovery_scope_lifecycle_and_integrity(migrated_d
             failed_job = await jobs.submit_job(project, request.model_copy(update={"request_id": uuid4()}), actor, db)
         def execute_failure(*, snapshot, **_):
             assert (snapshot / "sample.py").read_text() == "value = 2\n"
-            return sandbox.SandboxResult(1, False, "candidate failed", "", False, False)
+            return sandbox.SandboxResult(1, False, "= short test summary info =\nFAILED sample.py::test_value - AssertionError: assert 2 == 3\n1 failed, 2 passed in 0.1s\n", "", False, False)
         monkeypatch.setattr(sandbox, "_run_prepared_snapshot", execute_failure)
         assert await worker.process_once("tl04-test-worker")
         async with sessions() as db:
             failed = await evidence(db)
             assert failed.state == "failed" and failed.latest_attempt.id == failed_job.id
             assert failed.latest_attempt.exit_code == 1
+        assert tree() == before
+        # TL06: bind explicitly approved context to the same failed candidate, with no real AI calls.
+        from app.services.test_execution.failure_investigation import InvestigationSelection, InvestigationRequest
+        import json
+        selection = InvestigationSelection(failure_name="sample.py::test_value")
+        calls = []
+        async def fake_completion(**kwargs):
+            calls.append(kwargs)
+            ctx = json.loads(kwargs["prompt"])
+            assert ctx["failure_detail"] == "AssertionError: assert 2 == 3"
+            assert ctx["baseline_detail"] == "AssertionError: assert 1 == 2"
+            assert [item["text"] for item in ctx["excerpts"]] == ["value = 1\n", "value = 2\n"]
+            return SimpleNamespace(provider="test", model_id="fake", api_model="fake", text=json.dumps({
+                "summary": "A persistent assertion failure.", "likely_cause": "The value differs.",
+                "patch_effect": "The value changed but the test still fails.",
+                "evidence": [{"source_id": "failure", "quote": "assert 2 == 3"},
+                             {"source_id": "source_2", "quote": "value = 2"}],
+                "files_to_inspect": ["sample.py"], "recommended_checks": ["Check the expected value."],
+                "limitations": ["Only an excerpt was provided."],
+            }))
+        monkeypatch.setattr(jobs, "generate_completion", fake_completion)
+        async with sessions() as db:
+            response = Response()
+            preview = await jobs.preview_test_investigation(project, failed_job.id, selection, actor, db, response)
+            assert response.headers["Cache-Control"] == "no-store"
+            assert preview.context.job_id == failed_job.id and preview.context.candidate["task_id"] == str(ready.id)
+            assert not calls
+            approved_request = InvestigationRequest(**selection.model_dump(), approval="investigate", context_sha256=preview.context_sha256)
+            with pytest.raises(HTTPException) as exc:
+                await jobs.investigate_test_failure(project, failed_job.id,
+                    approved_request.model_copy(update={"context_sha256": "0" * 64}), actor, db, Response())
+            assert exc.value.status_code == 409 and not calls
+            with pytest.raises(HTTPException) as exc:
+                await jobs.investigate_test_failure(project, failed_job.id, approved_request,
+                    SimpleNamespace(id=foreign.id), db, Response())
+            assert exc.value.status_code == 404 and not calls
+            with pytest.raises(HTTPException) as exc:
+                await jobs.preview_test_investigation(other, failed_job.id, selection, actor, db, Response())
+            assert exc.value.status_code == 404 and not calls
+            with pytest.raises(HTTPException) as exc:
+                await jobs.preview_test_investigation(project, failed_job.id,
+                    selection.model_copy(update={"additional_paths": ["../foreign.py"]}), actor, db, Response())
+            assert exc.value.status_code == 409 and not calls
+            result = await jobs.investigate_test_failure(project, failed_job.id, approved_request, actor, db, Response())
+            assert len(calls) == 1 and result.job_id == failed_job.id and result.context_sha256 == preview.context_sha256
+            assert result.diagnosis.evidence[1].quote == "value = 2"
+            assert (await db.get(ProjectReviewTask, ready.id)).patch_status == "ready"
+        async with sessions.begin() as db:
+            (await db.get(ProjectReviewTask, ready.id)).patch = replacement
+        async with sessions() as db:
+            with pytest.raises(HTTPException) as exc:
+                await jobs.investigate_test_failure(project, failed_job.id, approved_request, actor, db, Response())
+            assert exc.value.status_code == 409 and len(calls) == 1
+        async with sessions.begin() as db:
+            (await db.get(ProjectReviewTask, ready.id)).patch = patch
         assert tree() == before
         # A rejected proposal after queuing fails closed instead of running the saved snapshot.
         async with sessions() as db:
