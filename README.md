@@ -1,380 +1,105 @@
-# ForgePath Backend
+# ForgePath backend
 
-Private, user-scoped backend services for ForgePath, an AI-assisted software engineering application. The API accepts bounded browser-uploaded source snapshots, performs codebase analysis, preserves review and approval state, and keeps consequential actions behind explicit user decisions.
-
-Built with FastAPI, SQLAlchemy, PostgreSQL, Alembic, SQLite, Chroma, and LangGraph.
-
-## What is implemented
-
-- Account registration, login, refresh-session rotation/revocation, profile updates, email verification, and password reset.
-- User-owned projects and immutable private source snapshots.
-- Persistent owned-project listing supports reopening prior sessions without exposing another user's projects.
-- Initial codebase reviews with durable job state, leases, retry handling, and AI-usage tracking.
-- File investigation, code search, reference-integrity checks, and context-aware reports.
-- Opt-in semantic indexing with snapshot-pinned vector namespaces.
-- Snapshot-pinned project conversations with deterministic structural fallback, optional authorized semantic retrieval, and source-verified evidence.
-- Review findings promoted into explicit tasks.
-- Task planning, patch generation, proposal approval/rejection, and verified `.diff` export.
-- Explicitly confirmed browser-local patch application with full-snapshot and file-hash validation.
-- Detection of approved patches when their exact proposed content appears in a later upload.
-- Legacy administrator-mapped local workspace APIs for planning, patching, rollback, and tests.
-- Platform-managed NVIDIA Nemotron plus encrypted per-user NVIDIA, OpenAI, Anthropic, and Hugging Face credentials.
-
-AI-backed operations may incur provider charges and should be initiated deliberately.
+ForgePath turns a local folder into a versioned engineering workspace. The API accepts an owned snapshot, records review findings and tracks a proposed fix from planning through sandbox tests and human approval. The browser holds permission to the original folder. Uploaded project IDs identify database records and private snapshots.
 
 ## Architecture
 
-```text
-React client
-    |
-    v
-FastAPI
-    +-- PostgreSQL: users, projects, reviews, tasks, settings, usage, workflows
-    +-- Private filesystem: immutable user/project/snapshot source trees
-    +-- SQLite: owner-scoped local instructions and project conversations
-    +-- Chroma: optional snapshot-scoped semantic indexes
-    +-- AI providers: platform configuration or encrypted per-user credentials
+```mermaid
+flowchart LR
+  Browser -->|snapshot and decisions| API[FastAPI]
+  API --> PG[(PostgreSQL)]
+  API --> Files[Private snapshot storage]
+  API --> Context[(SQLite context and conversations)]
+  API --> Vectors[(Chroma semantic indexes)]
+  Review[Review worker] --> PG
+  Review --> Files
+  Review --> AI[Configured AI provider]
+  API --> AI
+  Tests[Test worker] --> PG
+  Tests --> Files
+  Tests --> Docker[Isolated test container]
+  Browser -->|approved local write| Folder[Selected folder]
 ```
 
-PostgreSQL is the source of truth for durable application state. Source snapshots are stored outside PostgreSQL in an operator-selected private directory. Enabled SQLite and Chroma data must also be included in the deployment backup strategy.
+| Location | Responsibility |
+|---|---|
+| `app/api/v1/routes/` | Authentication, projects, investigations, review tasks, approvals, execution and job history |
+| `app/models/`, `app/schemas/`, `app/db/` | SQLAlchemy records, validated contracts and async database sessions |
+| `app/services/` | Snapshot publication, source retrieval, semantic indexing, conversations, planning and patch verification |
+| `app/services/test_execution/` | Candidate identity, execution, evidence, baseline comparison, repair and recovery |
+| `app/core/` | Configuration, security primitives and provider adapters |
+| `alembic/versions/`, `sandbox/`, `tests/` | Database evolution, runner images and regression coverage |
 
-## Requirements
+### From review to application
 
-- Python 3.13 recommended (the container image uses Python 3.13).
-- PostgreSQL 16 recommended.
-- Docker with Compose, or an independently managed PostgreSQL instance.
-- A Brevo API key and verified sender for verification/reset emails.
-- The sibling `ForgePath--Frontend` repository for the browser application.
+1. Ingest eligible files into an owner-scoped snapshot. The manifest records identity, checksums and inventory. Reconnecting a folder requires verifying the selected local contents.
+2. A review worker processes the initial review. Investigation supports source-backed conversation, lexical retrieval and optional explicitly authorized semantic indexing. A user can turn a saved review finding into a task and approve planning and patch generation.
+3. Test Lab can execute the saved snapshot or overlay a single proposed file in a disposable copy. Job evidence binds to the project, snapshot and candidate hashes. A baseline comparison and structured failures help explain what changed.
+4. Failure investigation and repair generation require explicit user actions. A generated repair has its own revision and evidence checks. Overlapping paid Test Lab operations are coordinated across PostgreSQL processes. A provider disconnect can still leave the billing outcome uncertain.
+5. Approval records the decision. Browser-local application separately verifies folder and file identity, writes the authorized change, reads it back and synchronizes a new snapshot. Historical records retain their original identities.
 
-## Local setup
+Legacy allowlisted server workspaces and LangGraph thread history use separate contracts. Their paths and thread IDs are distinct from uploaded projects and review tasks.
 
-### 1. Create and activate a virtual environment
+## Windows development
 
-PowerShell:
+Use Python 3.13, Docker Desktop with Linux containers, and the sibling frontend checkout. From this repository, create the environment once:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -B -m pip install --upgrade pip
 python -B -m pip install -r requirements.txt
 ```
 
-Direct production dependencies are pinned to the versions verified by the
-backend test suite so local and container installs do not silently drift.
+Supply configuration locally. Keep the same database and private snapshot directory for the API and workers. Use independent secrets for access tokens and password reset. Store encryption keys outside Git.
 
-The production requirements do not include pytest. Install it explicitly in development environments that run the test suite:
+| Environment | Value or purpose |
+|---|---|
+| `DATABASE_URL` | `postgresql+asyncpg://<user>:<url-encoded-password>@127.0.0.1:5433/<database>` |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | Compose database name, role, password and published port. Match the local API URL. |
+| `PROJECT_SNAPSHOT_DIRECTORY` | Absolute private path such as `C:\ForgePathData\snapshots`. Keep it outside uploaded folders. |
+| `FORGEPATH_CONVERSATION_DB` | Optional private SQLite conversation database path |
+| `JWT_SECRET_KEY`, `PASSWORD_RESET_SECRET_KEY` | Independent server secrets of at least 32 characters each |
+| `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_DAYS` | HS256 and session lifetimes |
+| `CORS_ORIGINS`, `TRUSTED_HOSTS`, `REFRESH_COOKIE_SECURE` | Allowed browser origins, host names and HTTPS-only refresh cookie policy |
+| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` | Transactional email configuration. Key and sender address are required settings. |
+| `PASSWORD_RESET_OTP_EXPIRE_MINUTES`, `PASSWORD_RESET_OTP_MAX_ATTEMPTS` | Reset-code lifetime and attempt limit |
+| `NVIDIA_API_KEY` | Platform key for NVIDIA reasoning and embeddings |
+| `AI_CREDENTIALS_ENCRYPTION_KEY` | Stable encryption key for personal provider credentials. Preserve it when restoring the database. |
+| `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_BATCH_SIZE` | Enable with `nvidia`, `nvidia/nemotron-3.5-embed-1b`, 2048 dimensions. Default batch size is 32. |
+| `PLATFORM_COMPLETION_QUOTA`, `PLATFORM_EMBEDDING_QUOTA` | JSON policies with positive `user_requests`, `global_requests` and `window_seconds`. Completion optionally reserves output tokens. Supply deployment-specific limits. |
+| `FORGEPATH_INVESTIGATION_REQUIRE_BYOK` | Require personal credentials for investigation completion |
+| `WORKSPACE_ALLOWED_ROOTS`, `WORKSPACE_ROOT_OWNERS` | Administrator-controlled legacy workspace access; individual roots need owner assignments |
+| `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS` | Trusted local opt-in for synchronous execution. Queued worker execution is the default. |
 
-```powershell
-python -B -m pip install pytest
-```
+The managed language model is `nvidia/nemotron-3-ultra-550b-a55b`. Settings also supports personal NVIDIA, OpenAI, Anthropic and Hugging Face credentials. A personal-key failure must surface to the user. The semantic index uses its configured embedding model independently; replacement indexing needs consent. See [platform quota accounting](docs/platform-ai-quota.md).
 
-POSIX:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -B -m pip install --upgrade pip
-python -B -m pip install -r requirements.txt
-```
-
-### 2. Configure the environment
-
-Create `.env`, replace every placeholder, and never commit it. The same file is
-used by local Python commands and by Docker Compose.
-
-```dotenv
-POSTGRES_DB=forgepath
-POSTGRES_USER=forgepath_user
-POSTGRES_PASSWORD=<strong-random-url-safe-password>
-
-DATABASE_URL=postgresql+asyncpg://forgepath_user:<same-password>@localhost:5433/forgepath
-
-JWT_SECRET_KEY=<at-least-32-random-characters>
-PASSWORD_RESET_SECRET_KEY=<independent-random-secret-at-least-32-characters>
-
-BREVO_API_KEY=<brevo-api-key>
-BREVO_SENDER_EMAIL=<verified-sender@example.com>
-BREVO_SENDER_NAME=ForgePath
-
-CORS_ORIGINS=https://localhost:5173
-TRUSTED_HOSTS=localhost,127.0.0.1,backend
-REFRESH_COOKIE_SECURE=false
-
-PROJECT_SNAPSHOT_DIRECTORY=<absolute-private-directory-for-local-python>
-AI_CREDENTIALS_ENCRYPTION_KEY=<fernet-key>
-```
-
-Use `REFRESH_COOKIE_SECURE=false` only for the loopback HTTP Docker frontend.
-Keep it `true` behind production HTTPS. Compose replaces `DATABASE_URL`, snapshot
-storage, conversation storage, and the XDG data directory with container-private
-values; local Python continues using the values above.
-
-Generate independent secrets locally:
-
-```powershell
-python -B -c "import secrets; print(secrets.token_urlsafe(48))"
-python -B -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
-
-### 3. Start with Docker Compose
-
-Validate interpolation before creating containers:
-
-```powershell
-docker compose config --quiet
-```
-
-Start PostgreSQL, apply Alembic explicitly, and then start the application:
-
-```powershell
-docker compose build backend frontend
-docker compose up -d db
-docker compose run --rm migrate
-docker compose up -d
-docker compose ps
-```
-
-Compose never applies migrations during backend startup. PostgreSQL, FastAPI, and
-the frontend bind to `127.0.0.1` by default. The frontend is available at
-`http://127.0.0.1:5173`; it proxies `/api` internally to FastAPI. Private snapshots,
-conversation history, semantic vectors, and job receipts persist in the
-`forgepath_private_data` volume.
-
-pgAdmin is optional and does not start normally. Set a strong `PGADMIN_PASSWORD`
-in `.env`, then start it only when needed:
-
-```powershell
-docker compose --profile tools up -d pgadmin
-```
-
-Stop the stack without deleting its named volumes:
-
-```powershell
-docker compose down
-```
-
-### 4. Local Python development
-
-To run FastAPI outside Docker, start only PostgreSQL and use the activated Python
-environment:
+Start PostgreSQL and inspect the database revision:
 
 ```powershell
 docker compose up -d db
 python -B -m alembic heads
-python -B -m alembic upgrade head
 python -B -m alembic current
-python -B -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-There should be exactly one Alembic head. Apply migrations before starting code
-that depends on a new schema revision.
+Back up an existing database before upgrading. After reviewing and approving the migration, run `python -B -m alembic upgrade head` and check `current` again. Run each process below in a **separate activated backend terminal**:
 
-- API root: `http://127.0.0.1:8000/`
-- OpenAPI UI: `http://127.0.0.1:8000/docs`
-- Health: `http://127.0.0.1:8000/health`
-- Database health: `http://127.0.0.1:8000/health/db`
-
-## Configuration reference
-
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `DATABASE_URL` | Yes | Async SQLAlchemy PostgreSQL URL. |
-| `JWT_SECRET_KEY` | Yes | Access-token signing key; minimum 32 characters. |
-| `JWT_ALGORITHM` | No | JWT algorithm; currently restricted to `HS256`. |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Access-token lifetime; default `30`. |
-| `REFRESH_TOKEN_EXPIRE_DAYS` | No | Refresh-token lifetime; default `7`. |
-| `REFRESH_COOKIE_SECURE` | No | Require HTTPS refresh cookies; defaults to `true`. |
-| `CORS_ORIGINS` | No | Comma-separated allowed frontend origins. |
-| `TRUSTED_HOSTS` | No | Comma-separated HTTP Host allowlist. Configure the public API hostname in production. |
-| `BREVO_API_KEY` | Yes | Transactional email credential. |
-| `BREVO_SENDER_EMAIL` | Yes | Verified sender address. |
-| `BREVO_SENDER_NAME` | No | Sender display name. |
-| `PASSWORD_RESET_SECRET_KEY` | Yes | Independent password-reset signing secret; minimum 32 characters. |
-| `PROJECT_SNAPSHOT_DIRECTORY` | For uploads | Absolute private directory for immutable snapshots. |
-| `AI_CREDENTIALS_ENCRYPTION_KEY` | For personal providers | Fernet key used to encrypt user API keys. |
-| `NVIDIA_API_KEY` | For platform AI | One server-only credential for Nemotron 3 Ultra completions and NVIDIA semantic embeddings. |
-| `EMBEDDING_PROVIDER` | No | Set to `nvidia` to enable semantic indexing. The old `openai` value starts with indexing disabled until changed. |
-| `EMBEDDING_MODEL` | No | Defaults to `nvidia/nemotron-3.5-embed-1b`. |
-| `EMBEDDING_DIMENSIONS` | No | Defaults to `2048`; NVIDIA supports `128–2048`. |
-| `EMBEDDING_BATCH_SIZE` | No | Embedding batch size, `1–128`. |
-| `FORGEPATH_CONVERSATION_DB` | No | Absolute SQLite path for project conversations. |
-| `FORGEPATH_INVESTIGATION_REQUIRE_BYOK` | No | Require a saved personal provider before persistent investigation calls; defaults to `false`. |
-| `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS` | No | Trusted local-development opt-in for synchronous tests; defaults to `false`. Prefer the Test Lab worker. |
-| `WORKSPACE_ALLOWED_ROOTS` | For legacy APIs | Semicolon-separated server-local roots. |
-| `WORKSPACE_ROOT_OWNERS` | For legacy APIs | JSON mapping of exact roots to owner UUIDs. |
-
-### Storage permissions
-
-`PROJECT_SNAPSHOT_DIRECTORY` must be absolute, private to the backend service account, and not a symlink or junction. On POSIX systems ForgePath rejects snapshot roots accessible by group or other users.
-
-The conversation SQLite database contains questions, reports, and verified source quotations in plaintext. Restrict its permissions and back it up only when history must be retained.
-
-Legacy local-instruction SQLite files are stored in per-user directories when an authenticated workspace scope is active. Investigation conversations share one configured SQLite file but every operation is constrained by both owner and project identifiers.
-
-## Primary API areas
-
-All application endpoints are under `/api/v1`.
-
-| Area | Prefix | Notes |
-| --- | --- | --- |
-| Authentication | `/auth` | Signup, login, refresh, logout, profile update, verification, reset. |
-| Projects | `/projects` | User-owned lifecycle and deletion. |
-| Snapshots | `/projects/{id}/snapshot` | Bounded browser source upload and metadata. |
-| Reviews | `/projects/{id}/reviews` | Initial review jobs and results. |
-| Tasks | `/projects/{id}/tasks` | Findings, plans, patches, decisions, exports. |
-| Investigation | `/projects/{id}/investigation*` | Snapshot file and context-aware analysis. |
-| Conversations | `/projects/{id}/investigation/conversations` | Persistent snapshot-pinned questions; preview is free and AI/embedding calls require explicit confirmation. |
-| Semantic index | `/projects/{id}/semantic-index*` | Estimate, build, status, search, removal. |
-| AI configuration | `/ai/configuration` | Encrypted per-user provider settings. |
-| AI usage | `/ai/usage` | User-scoped usage and test metrics. |
-| Legacy workspace | `/workspace`, `/task-planning`, `/code-patch` | Administrator-mapped local workflows. |
-| Agent orchestration | `/agent/workflows` | Approval-gated local workflow state. |
-
-Use `/docs` as the generated request/response reference for the running revision.
-
-## Browser-project workflow
-
-```text
-Select folder
-  -> preview permitted files
-  -> upload immutable snapshot
-  -> initial review
-  -> save finding as task
-  -> approve and create plan
-  -> create patch proposal
-  -> approve or reject proposal
-  -> explicitly confirm local application
-  -> verify the connected folder and exact source hash
-  -> replace one existing file in the browser
-  -> upload the updated immutable snapshot
-  -> reconcile the exact proposal as applied
+```powershell
+python -B -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
-
-Approval of a plan or patch never edits a file by itself. Local application requires a separate confirmation and browser write permission. Browser-uploaded projects are not arbitrary server filesystem paths, and the backend never receives a client filesystem path.
-
-## Security boundaries
-
-- Every project, review, task, snapshot, conversation, and semantic namespace is user-scoped.
-- Sign-out revokes the hashed refresh-session record and removes the HTTP-only refresh cookie.
-- Snapshot paths are relative, bounded, extension-checked, and screened for sensitive filenames and credential-like content.
-- Snapshots are immutable and checksum-verified when read.
-- Plans, patches, decisions, and exports are pinned to exact snapshots and hashes.
-- Local patch application reauthorizes the approved proposal immediately before the browser write and binds the replacement upload to its expected base snapshot.
-- Duplicate paid planning/patch calls are fenced with durable tokens and timeouts.
-- Personal provider keys are encrypted with Fernet and never serialized in API responses.
-- Legacy workspace APIs require both an allowlisted root and explicit root-to-user ownership.
-- Patch application, rollback, test execution, connection tests, and other consequential actions require explicit authorization.
-- Do not expose PostgreSQL, pgAdmin, snapshot storage, Chroma, SQLite, or development servers to untrusted networks.
-
-## Isolated test execution
-
-### Persistent initial-review worker
-
-Initial snapshot reviews are queued in PostgreSQL and claimed by a separate
-worker. Compose starts `review-worker` with the normal application stack. For
-local Python development, keep this command running in a separate activated
-backend terminal:
 
 ```powershell
 python -B -m app.services.project_review_worker
 ```
 
-The worker revalidates the active snapshot before its first provider call.
-Expired queued claims are safe to reclaim because no provider call has begun;
-expired running reviews are marked interrupted and are never retried without a
-new explicit request.
-
-### Persistent Test Lab worker
-
-The `project_test_jobs` table stores explicit approvals pinned to the owner,
-project, snapshot ID/hash, runner and timeout. Migration `6f17a8c2d904` adds
-worker leases, cancellation requests and bounded output to the stage 1 table.
-It preserves existing jobs and execution history. Review the migration and run
-`python -B -m alembic upgrade head` before starting a worker; do not start a
-worker against the old schema. Previously queued stage 1 preview approvals are
-retained as `stale` and require a fresh approval before execution.
-
-- `POST /api/v1/projects/{id}/tests/jobs`: queue an approval with a caller-generated
-  UUID `request_id`, `expected_snapshot_id`, `runner`, `timeout_seconds`, and
-  `approval: "run"`. Reuse the same request ID when retrying an uncertain response.
-- `GET /api/v1/projects/{id}/tests/jobs`: owned history, with `limit` (1–100) and `offset`.
-- `GET /api/v1/projects/{id}/tests/jobs/{job_id}`: owned status.
-- `GET /api/v1/projects/{id}/tests/worker-status` returns worker availability and the most recent heartbeat to the authenticated project owner. The worker writes a heartbeat every five seconds, including while executing a job. A heartbeat expires after 20 seconds. Before the first report, availability is unknown.
-- `POST /api/v1/projects/{id}/tests/jobs/{job_id}/cancel`: cancel a queued job or
-  request termination of a running sandbox. A running job stays `running` until
-  the worker confirms sandbox cleanup and saves its terminal state.
-
-Only one queued/running job may exist per project. A new submission for a newer
-snapshot marks an older queued approval stale. Replaying a request returns its
-saved state; it never restarts a cancelled job. The worker checks the owner,
-active snapshot ID/hash and source integrity before executing. It keeps a
-30-second renewable lease, stores at most 64 KiB per output stream, and marks
-abandoned runs as errors only after verifying container removal. Retrying an
-abandoned job requires a new explicit approval.
-
-TL01 migration `c6a802bd9471` seeds one shared worker slot. Claims lock this row until the capacity check and job transition commit. Queued jobs may wait longer than the execution timeout. The API reports queue wait separately from the runner's measured duration. An expired lease waits for recovery. If cleanup is blocked, restore the worker's access to the same Docker engine and allow recovery to verify removal. Keep old workers stopped when deploying the new claim protocol.
-
-Run focused checks in the activated backend environment:
-
-```powershell
-python -B scripts/check_workspace_security.py
-python -B -m pytest -q -p no:cacheprovider tests/test_project_test_jobs.py
-python -B -m pytest -q -p no:cacheprovider tests/test_project_test_worker.py tests/test_sandbox_execution.py
-```
-
-With the dedicated disposable PostgreSQL fixture configured as described below:
-
-```powershell
-python -B -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py -k "project_test_jobs or project_test_worker"
-```
-
-That opt-in integration fixture applies migrations only to its validated test
-database. For the application database, run `python -B -m alembic upgrade head`
-yourself only after reviewing the migration and verification results.
-
-### Worker deployment and execution adapter
-
-Build the sandbox images below first. For local Python development, run the API
-and this worker in separate terminals with the same database and
-`PROJECT_SNAPSHOT_DIRECTORY` configuration:
-
 ```powershell
 python -B -m app.services.test_execution.worker
 ```
 
-For Compose, the worker is an **opt-in profile**. It reads the same private
-snapshot volume as the API, streams only verified files to the sandbox over
-stdin, and does not mount that volume in a sandbox container. Use this profile
-only when the API also runs in Compose; a locally run API uses a different
-snapshot directory and needs the local Python worker above:
+Starting a review worker can consume an already authorized review and call a provider. Start Vite from the frontend repository. Use one API and one snapshot storage configuration.
 
-```powershell
-docker compose build test-worker
-docker compose --profile test-worker up -d test-worker
-docker compose ps test-worker
-```
+## Docker deployment and sandbox images
 
-The worker alone receives the Docker socket; the API container never does.
-The worker receives only its database connection and inert placeholders for
-unrelated application settings, not provider credentials.
-Docker socket access grants powerful control of the host. Run this profile only
-on a trusted local machine or a dedicated sandbox host. For Linux engines whose
-socket group is not 0, set `DOCKER_SOCKET_GID` to the numeric socket group before
-starting the worker. Production deployment needs a dedicated Docker engine and
-operational isolation appropriate to that host. The older synchronous endpoint
-still requires a locally run FastAPI process with Docker; the Test Lab UI now
-defaults to the persistent worker queue.
-
-ForgePath supports authorized test execution against saved,
-user-owned project snapshots using isolated Docker containers.
-
-Supported runners:
-
-- Python — pytest
-- JavaScript — npm test
-- Go — go test ./...
-
-Build the sandbox images:
+Build runner images on the test worker's Docker engine before using each runner:
 
 ```powershell
 docker build -f sandbox/Dockerfile.pytest -t forgepath-pytest-sandbox:dev sandbox
@@ -382,113 +107,25 @@ docker build -f sandbox/Dockerfile.npm -t forgepath-npm-sandbox:dev sandbox
 docker build -f sandbox/Dockerfile.go -t forgepath-go-sandbox:dev sandbox
 ```
 
-With those images built and Docker accessible from the activated backend
-terminal, the real streamed-worker smoke test is opt-in:
+For an all-Compose deployment, first drain and stop local application processes. Keep both repositories side by side. Validate with `docker compose config --quiet`, build with `docker compose build backend frontend review-worker test-worker`, and start `db`. After operator approval use `docker compose run --rm migrate`. Start the application with `docker compose up -d backend frontend review-worker` and enable queued tests with `docker compose --profile test-worker up -d test-worker`. Inspect `docker compose ps`. Compose uses container storage paths; switching between local and Compose modes requires planning for the private data volume.
+
+The test worker accepts predefined runners, serializes claims and verifies cleanup. The sandbox disables networking and applies user, capability, process, CPU and memory restrictions. The worker's Docker socket gives it considerable authority over its engine. Isolate that engine from production services before accepting untrusted workloads.
+
+## Verification and operations
 
 ```powershell
-$env:FORGEPATH_DOCKER_TESTS = "1"
-python -B -m pytest -q -p no:cacheprovider tests/test_project_test_execution.py -k "real_worker_streams or real_worker_cancels"
-Remove-Item Env:FORGEPATH_DOCKER_TESTS
-```
-
-Security features:
-
-- Explicit execution authorization.
-- Account and project isolation.
-- Disabled container networking.
-- Non-root execution.
-- Resource and execution time limits.
-- Automatic container cleanup.
-- No fallback to host execution.
-
-External dependency
-provisioning is not yet supported.
-
-## Tests and verification
-
-Run the isolated security/regression suite without loading `.env`, contacting providers, or executing subprocesses:
-
-```powershell
+python -B -m pytest -q --tb=short -p no:cacheprovider
 python -B scripts/check_workspace_security.py
 ```
 
-This suite creates temporary SQLite databases and verifies owner isolation, WAL persistence, integrity checks, conversation deletion boundaries, and legacy instruction separation. It never uses a production SQLite file.
+PostgreSQL integration tests require `FORGEPATH_M10_TEST_DATABASE_URL` targeting a dedicated disposable test database. The fixture restricts the host, port, role and database name and applies migrations **to that test database**. Real sandbox checks require an explicitly enabled Docker test environment. Review skips separately from passing tests.
 
-Run the complete suite when the test environment is configured:
+| Symptom | First check |
+|---|---|
+| Queue wait grows while execution duration stays empty | Inspect worker heartbeat, job phase, Docker access and the worker terminal. The timeout begins with execution. |
+| Cleanup blocked after interruption | Restore access to the same Docker engine and let the worker verify removal. Preserve the job and lease evidence. |
+| Snapshot missing or stale | Compare project and snapshot IDs, API/worker storage roots, and any pending publication. Re-snapshot the verified folder when prompted. |
+| Platform AI returns 429 or 503 | Check quota windows, configured allowances, database health and credential ownership before authorizing another request. |
+| Tests pass on a snapshot but a patch is still pending | Inspect the execution target and candidate hashes. A saved-snapshot result describes the original tree. |
 
-```powershell
-python -B -m pytest -q
-```
-
-Profile persistence also has an opt-in PostgreSQL integration test. It requires the dedicated disposable database identity enforced by `tests/test_postgres_integration.py`; the test refuses any other host, database, or user and applies migrations only to that test database. Ports `5545` and `5546` are reserved for this fixture so it does not overlap the existing M10 development container on port `5544`.
-
-```powershell
-docker run --name forgepath-profile-test-db --rm -d -p 127.0.0.1:5545:5432 -e POSTGRES_DB=forgepath_m10 -e POSTGRES_USER=forgepath_test -e POSTGRES_PASSWORD=forgepath_test postgres:16-alpine
-docker exec forgepath-profile-test-db pg_isready -U forgepath_test -d forgepath_m10
-$env:FORGEPATH_M10_TEST_DATABASE_URL = "postgresql+asyncpg://forgepath_test:forgepath_test@127.0.0.1:5545/forgepath_m10"
-python -B -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py -k profile_update
-Remove-Item Env:FORGEPATH_M10_TEST_DATABASE_URL
-docker stop forgepath-profile-test-db
-```
-
-Read-only migration checks:
-
-```powershell
-python -B -m alembic heads
-python -B -m alembic current
-```
-
-The isolated runner supplies test-only settings, blocks network/process access, and disables automatic third-party pytest plugin loading.
-
-## Repository layout
-
-```text
-app/
-  api/                 FastAPI routers and dependencies
-  core/                settings, auth, provider and request contexts
-  db/                  SQLAlchemy engine and declarative base
-  models/              PostgreSQL ORM models
-  schemas/             validated API/service contracts
-  services/            snapshots, reviews, indexing, planning, patches, agents
-alembic/versions/       ordered PostgreSQL migrations
-scripts/                isolated checks and maintenance helpers
-tests/                  unit, route, security, and workflow regressions
-```
-
-## Troubleshooting
-
-### Import fails before the server starts
-
-Settings are validated at import time. Confirm the database URL, JWT/reset secrets, and Brevo values are present. Do not weaken validation or place real credentials in source control.
-
-### Login works, but refresh fails locally
-
-For trusted HTTP development, set `REFRESH_COOKIE_SECURE=false`. Restore secure cookies before HTTPS deployment.
-
-### Snapshot upload returns 503
-
-Confirm `PROJECT_SNAPSHOT_DIRECTORY` is absolute, writable by the service account, not a link/junction, and privately permissioned.
-
-### Semantic indexing returns 503
-
-Indexing is optional. Set `EMBEDDING_PROVIDER=nvidia`, `EMBEDDING_MODEL=nvidia/nemotron-3.5-embed-1b`, and `EMBEDDING_DIMENSIONS=2048`, and provide the server-only `NVIDIA_API_KEY`. Restart after changing these values. If the previous OpenAI model or dimensions remain explicitly configured, replace those values as well. Existing incompatible collections are preserved and require an explicitly confirmed re-index.
-
-### Personal AI settings return 503
-
-Set a valid Fernet `AI_CREDENTIALS_ENCRYPTION_KEY`. Existing ciphertext requires the same key.
-
-### A task becomes historical after upload
-
-Tasks are pinned to their source snapshot. Create new work from the current review. Approved proposals whose exact content appears in a new snapshot are marked applied.
-
-## Operational notes
-
-- Back up PostgreSQL and any enabled snapshot, SQLite, and Chroma storage.
-- Apply migrations once per deployment before starting the new revision.
-- The included frontend nginx container supplies SPA fallback, bounded uploads, long API timeouts, and baseline security headers. Terminate production TLS at a trusted reverse proxy and keep refresh cookies secure.
-- Compose services bind to loopback by default. Set an explicit bind address only behind a firewall or reverse proxy.
-- Coordinate local Chroma access; multi-worker indexing needs a durable distributed lock/job queue.
-
-## Related repository
-
-The React client lives in `ForgePath--Frontend`. Its Vite server proxies `/api` to `http://127.0.0.1:8000` by default.
+For private beta, restrict ingress and registration, terminate HTTPS at a trusted endpoint, configure cookie and origin policies, and monitor database health, worker heartbeat, stale leases and provider failures. Back up PostgreSQL, private snapshots, SQLite data, relevant vector collections and encryption-key recovery material together. Rehearse restoration into an isolated environment. Live mid-execution interruption and interrupted browser upload still need operational verification. See the [execution boundary audit](docs/security/execution-surface-audit.md) and [review recovery notes](docs/security/review-job-recovery.md).
