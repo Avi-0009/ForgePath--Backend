@@ -350,3 +350,61 @@ def test_expired_lease_stays_running_if_cleanup_cannot_be_verified(tmp_path, mon
                 assert saved.status == "running" and saved.finished_at is None
                 assert saved.phase == "cleanup_blocked"
     asyncio.run(scenario())
+
+
+def test_tl09_expired_worker_cannot_renew_lease(tmp_path, monkeypatch):
+    import pytest
+
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project_id, source):
+            queued = await queue(sessions, owner, project_id, source)
+            assert await worker.claim_job("late-worker") == queued.id
+            expired = datetime.now(timezone.utc) - timedelta(minutes=1)
+            async with sessions() as db:
+                job = await db.get(ProjectTestJob, queued.id)
+                job.lease_expires_at = expired
+                await db.commit()
+            with pytest.raises(RuntimeError, match="lease was lost"):
+                await worker._tick(queued.id, "late-worker")
+            async with sessions() as db:
+                saved = await db.get(ProjectTestJob, queued.id)
+                assert saved.status == "running"
+                assert saved.lease_expires_at.replace(tzinfo=timezone.utc) == expired
+            cleaned = []
+            monkeypatch.setattr(worker, "_verify_container_cleanup", cleaned.append)
+            assert await worker.recover_expired() is True
+            assert cleaned == [worker._container_name(queued.id)]
+            async with sessions() as db:
+                saved = await db.get(ProjectTestJob, queued.id)
+                assert saved.status == "error"
+                assert saved.finished_at is not None
+    asyncio.run(scenario())
+
+
+def test_tl09_expired_worker_cannot_publish_result(tmp_path, monkeypatch):
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project_id, source):
+            queued = await queue(sessions, owner, project_id, source)
+            assert await worker.claim_job("late-worker") == queued.id
+            async with sessions() as db:
+                job = await db.get(ProjectTestJob, queued.id)
+                job.lease_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+                await db.commit()
+            result = SimpleNamespace(status="passed", exit_code=0, duration_ms=17,
+                                     stdout="1 passed", stderr="", stdout_truncated=False,
+                                     stderr_truncated=False)
+            await worker._finish(queued.id, "late-worker", result)
+            async with sessions() as db:
+                saved = await db.get(ProjectTestJob, queued.id)
+                assert saved.status == "running"
+                assert saved.finished_at is None
+                assert saved.exit_code is None
+            cleaned = []
+            monkeypatch.setattr(worker, "_verify_container_cleanup", cleaned.append)
+            assert await worker.recover_expired() is True
+            assert cleaned == [worker._container_name(queued.id)]
+            async with sessions() as db:
+                saved = await db.get(ProjectTestJob, queued.id)
+                assert saved.status == "error"
+                assert saved.exit_code is None
+    asyncio.run(scenario())

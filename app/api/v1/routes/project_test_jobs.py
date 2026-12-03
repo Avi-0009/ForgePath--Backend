@@ -20,6 +20,7 @@ from app.services.test_execution.failure_investigation import (
     canonical_context, validate_diagnosis,
 )
 from app.services.test_execution.investigation_loader import load_investigation
+from app.services.test_execution.paid_request_guard import paid_test_ai_request
 from app.services.test_execution.repair_contract import RepairRequest
 from app.services.test_execution.repair_workflow import save_investigation, get_repair_state, generate_repair
 from app.db.session import get_db
@@ -255,40 +256,46 @@ async def investigate_test_failure(project_id: UUID, job_id: UUID, payload: Inve
     """One explicitly authorized AI request; no execution, patch or approval writes."""
     response.headers["Cache-Control"] = "no-store"
     owner = user.id
-    selection = InvestigationSelection(failure_name=payload.failure_name, additional_paths=payload.additional_paths)
-    preview = await load_investigation(db, owner, project_id, job_id, selection)
-    if preview.context_sha256 != payload.context_sha256:
-        raise HTTPException(409, "Investigation context changed. Preview it again before authorizing AI.")
-    # Release the read transaction before waiting for the provider. Preserve only
-    # immutable request-scoped data; AI configuration and usage attribution use contextvars.
+    await owned_project(db, owner, project_id)
     await db.rollback()
-    try:
-        with ai_usage_context(operation="test_failure_investigation"):
-            completion = await generate_completion(instructions=INVESTIGATION_INSTRUCTIONS,
-                prompt=canonical_context(preview.context), max_output_tokens=2000)
-    except PlatformQuotaError:
-        raise
-    except AIProviderError:
-        raise HTTPException(502, "The configured AI provider could not complete this investigation. No fallback was requested.") from None
-    except Exception:
-        raise HTTPException(502, "The AI investigation failed. Check provider configuration before authorizing another attempt.") from None
-    try:
-        diagnosis = validate_diagnosis(completion.text, preview.context)
-    except InvestigationUnavailable as exc:
-        raise HTTPException(502, str(exc)) from None
-    # Re-resolve in a fresh transaction; do not display a result for an obsolete
-    # proposal. The provider request may already have consumed quota or incurred charges.
-    current = await load_investigation(db, owner, project_id, job_id, selection)
-    if current.context_sha256 != preview.context_sha256:
-        raise HTTPException(409, "Investigation context changed during AI execution. Preview again; charges may have applied.")
-    result = InvestigationResult(context_sha256=preview.context_sha256, project_id=project_id,
-        job_id=job_id, snapshot_id=preview.context.snapshot_id, failure_name=payload.failure_name,
-        provider=completion.provider, model_id=completion.model_id, api_model=completion.api_model,
-        diagnosis=diagnosis)
-    # Server-generated diagnosis only. The ready candidate's owner explicitly
-    # authorized this request; retain it for a separately authorized repair.
-    await save_investigation(db, owner, preview, result)
-    return result
+    async with paid_test_ai_request(db, owner, project_id) as verify_claim:
+        selection = InvestigationSelection(failure_name=payload.failure_name, additional_paths=payload.additional_paths)
+        preview = await load_investigation(db, owner, project_id, job_id, selection)
+        if preview.context_sha256 != payload.context_sha256:
+            raise HTTPException(409, "Investigation context changed. Preview it again before authorizing AI.")
+        # Release the read transaction before waiting for the provider. Preserve only
+        # immutable request-scoped data; AI configuration and usage attribution use contextvars.
+        await db.rollback()
+        await verify_claim()
+        try:
+            with ai_usage_context(operation="test_failure_investigation"):
+                completion = await generate_completion(instructions=INVESTIGATION_INSTRUCTIONS,
+                    prompt=canonical_context(preview.context), max_output_tokens=2000)
+        except PlatformQuotaError:
+            raise
+        except AIProviderError:
+            raise HTTPException(502, "The configured AI provider could not complete this investigation. No fallback was requested.") from None
+        except Exception:
+            raise HTTPException(502, "The AI investigation failed. Check provider configuration before authorizing another attempt.") from None
+        try:
+            diagnosis = validate_diagnosis(completion.text, preview.context)
+        except InvestigationUnavailable as exc:
+            raise HTTPException(502, str(exc)) from None
+        await verify_claim()
+        # Re-resolve in a fresh transaction; do not display a result for an obsolete
+        # proposal. The provider request may already have consumed quota or incurred charges.
+        current = await load_investigation(db, owner, project_id, job_id, selection)
+        if current.context_sha256 != preview.context_sha256:
+            raise HTTPException(409, "Investigation context changed during AI execution. Preview again; charges may have applied.")
+        result = InvestigationResult(context_sha256=preview.context_sha256, project_id=project_id,
+            job_id=job_id, snapshot_id=preview.context.snapshot_id, failure_name=payload.failure_name,
+            provider=completion.provider, model_id=completion.model_id, api_model=completion.api_model,
+            diagnosis=diagnosis)
+        # Server-generated diagnosis only. The ready candidate's owner explicitly
+        # authorized this request; retain it for a separately authorized repair.
+        await verify_claim()
+        await save_investigation(db, owner, preview, result)
+        return result
 
 
 @router.get("/{project_id}/tests/jobs/{job_id}/repair-state")

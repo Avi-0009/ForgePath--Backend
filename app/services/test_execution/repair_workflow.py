@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from app.core.ai_provider import AIProviderError, generate_completion
 from app.core.ai_usage_context import ai_usage_context
+from app.services.test_execution.paid_request_guard import paid_test_ai_request
 from app.models.project import Project
 from app.models.project_review_task import ProjectReviewTask
 from app.models.project_test_job import ProjectTestJob
@@ -160,9 +161,18 @@ async def repair_inputs(db, owner, project_id, job_id, payload: RepairRequest):
 
 
 async def generate_repair(db, owner, project_id, job_id, payload: RepairRequest):
+    # Acquire before reloading paid inputs; release the ORM transaction first.
+    await owned_project(db, owner, project_id)
+    await db.rollback()
+    async with paid_test_ai_request(db, owner, project_id) as verify_claim:
+        return await _generate_repair(db, owner, project_id, job_id, payload, verify_claim)
+
+
+async def _generate_repair(db, owner, project_id, job_id, payload: RepairRequest, verify_claim):
     task, saved, identity = await repair_inputs(db, owner, project_id, job_id, payload)
     prompt = repair_prompt(saved)
     await db.rollback()
+    await verify_claim()
     try:
         with ai_usage_context(operation="test_failure_repair"):
             completion = await generate_completion(instructions=REPAIR_INSTRUCTIONS, prompt=prompt, max_output_tokens=4000)
@@ -179,6 +189,7 @@ async def generate_repair(db, owner, project_id, job_id, payload: RepairRequest)
             _PatchProposal(summary=proposal.summary, proposed_code=proposal.proposed_code))
     except (ValueError, CodePatchError) as exc:
         raise HTTPException(502, "Provider did not return a valid, changed repair. The prior proposal is unchanged.") from exc
+    await verify_claim()
     # Reacquire both locks; another request might have replaced or approved the prior proposal.
     task, current, current_identity = await repair_inputs(db, owner, project_id, job_id, payload)
     if current != saved or current_identity != identity:
@@ -206,6 +217,7 @@ async def generate_repair(db, owner, project_id, job_id, payload: RepairRequest)
     # The revised candidate is unapproved. Previous evidence remains immutable and hash-pinned.
     task.patch_status = "ready"
     task.repair_workflow = {**state, "revisions": [*state["revisions"], record]}
+    await verify_claim()
     await db.commit()
     return {"task_id": str(identity.task_id), "snapshot_id": str(saved.context.snapshot_id),
             "candidate": new_identity.model_dump(mode="json"), "patch": patch.model_dump(mode="json"),

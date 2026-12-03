@@ -272,3 +272,43 @@ def test_cancelled_disk_mutation_is_drained_before_return():
             await task
         assert finished.is_set()
     asyncio.run(run())
+
+# TL09.5: real temporary snapshot storage + simulated database decision.
+def bound_upload_request(s, old):
+    original = "print('old')\n"
+    proposed = json.loads(s.body)["files"][0]["content"]
+    s.task.snapshot_id = old.snapshot_id
+    s.task.patch.update({"original_sha256": hashlib.sha256(original.encode()).hexdigest(), "proposed_code": proposed})
+    s.db.saved_tasks = copy.deepcopy(s.db.tasks)
+    request = Request(s.body, s.db, old.snapshot_id)
+    request.headers["x-forgepath-expected-patch"] = f'{s.task.id}:{s.task.patch["proposed_sha256"]}'
+    return request
+
+
+def test_tl09_bound_upload_publishes_exact_approved_source(scenario):
+    s = scenario; old = old_snapshot(s); request = bound_upload_request(s, old)
+    result = asyncio.run(routes.upload_project_snapshot(s.project_id, request, SimpleNamespace(id=s.owner), s.db))
+    assert result["applied_patch_task_ids"] == [str(s.task.id)]
+    assert s.db.commits == 1
+    assert s.task.patch_status == "applied"
+
+
+@pytest.mark.parametrize("change", ["revoked", "other_file", "wrong_hash"])
+def test_tl09_bound_upload_rejects_invalid_transition_before_publication(scenario, change):
+    s = scenario; old = old_snapshot(s); request = bound_upload_request(s, old)
+    if change == "revoked":
+        s.task.patch_status = "rejected"
+        s.db.saved_tasks = copy.deepcopy(s.db.tasks)
+    elif change == "other_file":
+        payload = json.loads(s.body)
+        payload["files"].append({"relative_path": "extra.py", "content": "x = 2\n"})
+        request._body = json.dumps(payload).encode()
+        request.headers["content-length"] = str(len(request._body))
+    else:
+        request.headers["x-forgepath-expected-patch"] = f'{s.task.id}:{"f" * 64}'
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes.upload_project_snapshot(s.project_id, request, SimpleNamespace(id=s.owner), s.db))
+    assert exc.value.status_code == 409
+    assert s.db.commits == 0
+    assert read_pending(s.directory) is None
+    assert storage.read_snapshot_manifest(s.owner, s.project_id) == old

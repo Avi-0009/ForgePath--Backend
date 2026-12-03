@@ -32,6 +32,7 @@ from app.services.project_snapshots import (
 from app.services.snapshot_recovery import durable_io
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
 from app.services.project_patch_reconciliation import find_applied_patch_task_ids
+from app.services.bound_patch_upload import parse_patch_precondition, verify_bound_patch_upload
 
 
 router = APIRouter(prefix="/projects", tags=["Project Sources"])
@@ -109,6 +110,9 @@ async def upload_project_snapshot(
         except ValueError:
             raise HTTPException(400, "Invalid expected snapshot identifier") from None
 
+    patch_precondition = parse_patch_precondition(
+        request.headers.get("x-forgepath-expected-patch"), expected_snapshot_id,
+    )
     cleanup_pending = False
     journal_possible = False
     try:
@@ -126,6 +130,27 @@ async def upload_project_snapshot(
             ):
                 raise HTTPException(409, "The project snapshot changed before this update was uploaded")
 
+            approved_tasks = (
+                await db.execute(
+                    select(ProjectReviewTask)
+                    .where(
+                        ProjectReviewTask.user_id == owner_id,
+                        ProjectReviewTask.project_id == project_id,
+                        ProjectReviewTask.patch_status == "approved",
+                    )
+                    .with_for_update().execution_options(populate_existing=True)
+                )
+            ).scalars().all()
+            if patch_precondition is not None:
+                await verify_bound_patch_upload(db, owner_id, project_id, current, approved_tasks,
+                    ((source.relative_path, source.content) for source in payload.files), patch_precondition)
+            applied_ids = find_applied_patch_task_ids(
+                approved_tasks,
+                ((source.relative_path, source.content) for source in payload.files),
+            )
+            if patch_precondition is not None and patch_precondition[0] not in applied_ids:
+                raise HTTPException(409, "The exact approved patch was not present in the submitted source.")
+
             manifest = await durable_io(stage_prepared_snapshot, owner_id, project_id, prepared)
             previous_id = current.snapshot_id if current is not None else None
             if manifest.snapshot_id != previous_id:
@@ -135,21 +160,6 @@ async def upload_project_snapshot(
                 await durable_io(begin_snapshot_publication, owner_id, project_id, previous_id, manifest.snapshot_id)
                 project.snapshot_publication_id = manifest.snapshot_id
 
-            approved_tasks = (
-                await db.execute(
-                    select(ProjectReviewTask)
-                    .where(
-                        ProjectReviewTask.user_id == owner_id,
-                        ProjectReviewTask.project_id == project_id,
-                        ProjectReviewTask.patch_status == "approved",
-                    )
-                    .with_for_update()
-                )
-            ).scalars().all()
-            applied_ids = find_applied_patch_task_ids(
-                approved_tasks,
-                ((source.relative_path, source.content) for source in payload.files),
-            )
             applied_at = datetime.now(timezone.utc)
             for task in approved_tasks:
                 if task.id in applied_ids:

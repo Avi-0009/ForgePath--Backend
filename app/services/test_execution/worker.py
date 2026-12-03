@@ -32,6 +32,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _lease_expired(expires_at: datetime | None, now: datetime) -> bool:
+    """A missing or elapsed lease cannot authorize a worker mutation."""
+    if expires_at is None:
+        return True
+    # SQLite's test fixture returns naive UTC timestamps. PostgreSQL returns
+    # timezone-aware values from the timezone-enabled column.
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= now
+
+
 def _container_name(job_id: UUID) -> str:
     return f"forgepath-job-{job_id.hex}"
 
@@ -48,7 +59,7 @@ async def recover_expired() -> bool:
     async with SessionLocal() as db:
         job = (await db.execute(select(ProjectTestJob).where(
             ProjectTestJob.status == "running",
-            or_(ProjectTestJob.lease_expires_at.is_(None), ProjectTestJob.lease_expires_at < _now()),
+            or_(ProjectTestJob.lease_expires_at.is_(None), ProjectTestJob.lease_expires_at <= _now()),
         ).order_by(ProjectTestJob.started_at).with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
         if job is None:
             return False
@@ -106,9 +117,11 @@ async def _tick(job_id: UUID, worker_id: str) -> bool:
             ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
             ProjectTestJob.status == "running",
         ).with_for_update())).scalar_one_or_none()
-        if job is None or job.cleanup_blocked_at is not None:
+        now = _now()
+        if (job is None or job.cleanup_blocked_at is not None
+                or _lease_expired(job.lease_expires_at, now)):
             raise RuntimeError("Test job lease was lost.")
-        job.lease_expires_at = _now() + timedelta(seconds=LEASE_SECONDS)
+        job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
         cancelled = job.cancel_requested_at is not None
         await db.commit()
         return cancelled
@@ -121,10 +134,12 @@ async def _finish(job_id: UUID, worker_id: str, result=None, *, status: str | No
             ProjectTestJob.id == job_id, ProjectTestJob.worker_id == worker_id,
             ProjectTestJob.status == "running",
         ).with_for_update())).scalar_one_or_none()
-        if job is None or job.cleanup_blocked_at is not None:
+        now = _now()
+        if (job is None or job.cleanup_blocked_at is not None
+                or _lease_expired(job.lease_expires_at, now)):
             return
         job.status = "cancelled" if job.cancel_requested_at is not None else (status or result.status)
-        job.finished_at = _now()
+        job.finished_at = now
         job.lease_expires_at = None
         if result is not None:
             stdout, stdout_cut = _bounded_output(result.stdout)

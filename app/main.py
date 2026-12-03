@@ -185,6 +185,7 @@ app.add_middleware(
         "Content-Type",
         "Accept",
         "X-ForgePath-Expected-Snapshot-Id",
+        "X-ForgePath-Expected-Patch",
     ],
 )
 
