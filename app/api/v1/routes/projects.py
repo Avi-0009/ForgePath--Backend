@@ -28,6 +28,7 @@ from app.models.project_test_job import ProjectTestJob
 from app.models.user import User
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
 from app.services.snapshot_recovery import durable_io
+from app.core.config import settings
 from app.services.project_snapshots import (
     delete_project_snapshot_storage, SnapshotConfigurationError,
 )
@@ -316,7 +317,8 @@ async def delete_project(
 
             await durable_io(purge_indexes)
             await durable_io(purge_project_conversations, current_user.id, project_id)
-            await durable_io(delete_project_snapshot_storage, current_user.id, project_id)
+            if settings.project_snapshot_backend == "filesystem":
+                await durable_io(delete_project_snapshot_storage, current_user.id, project_id)
         except HTTPException:
             raise
         except (SnapshotConfigurationError, ConversationStorageError, VectorStoreError, OSError, ValueError):

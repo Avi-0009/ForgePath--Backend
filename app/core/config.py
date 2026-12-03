@@ -133,6 +133,9 @@ class Settings(BaseSettings):
     # Explicit administrator assignments; the global allowlist alone grants no API access.
     workspace_root_owners: dict[str, UUID] = Field(default_factory=dict)
     project_snapshot_directory: str | None = None
+    project_snapshot_backend: Literal["filesystem", "postgresql"] = "filesystem"
+    project_snapshot_owner_quota_bytes: PositiveInt | None = None
+    project_snapshot_global_quota_bytes: PositiveInt | None = None
     project_review_submissions_enabled: bool = True
     project_test_submissions_enabled: bool = True
 

@@ -90,6 +90,92 @@ def _user_values(*, prefix: str = "test") -> dict:
 
 
 @pytest.mark.anyio
+async def test_durable_snapshot_publication_quota_and_cascade(migrated_database, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import HTTPException, Request
+    from sqlalchemy import select
+    from app.api.v1.routes.project_snapshots import upload_project_snapshot
+    from app.models.project import Project
+    from app.services import postgres_snapshots as store
+    from app.services.project_snapshots import SnapshotValidationError, SourceSnapshot, prepare_snapshot
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    one, two = _user_values(), _user_values()
+    project_ids = [uuid4(), uuid4()]
+    prepared = prepare_snapshot(SourceSnapshot(files=[
+        {"relative_path": "main.py", "content": "answer = 42\n"},
+    ]))
+    encoded = store.encode_snapshot(prepared)
+    monkeypatch.setattr(store.settings, "database_url", migrated_database)
+    monkeypatch.setattr(store.settings, "project_snapshot_backend", "postgresql")
+    monkeypatch.setattr(store.settings, "project_snapshot_owner_quota_bytes", len(encoded))
+    monkeypatch.setattr(store.settings, "project_snapshot_global_quota_bytes", len(encoded))
+    store._reader.cache_clear()
+
+    async def rollback_publication(project_id):
+        async with sessions() as db:
+            project = await db.scalar(select(Project).where(Project.id == project_id).with_for_update())
+            await store.stage_snapshot(db, project, None, prepared, encoded)
+            await db.rollback()
+
+    async def upload(project_id, owner_id, expected=None):
+        async def receive():
+            return {"type": "http.request", "body": encoded, "more_body": False}
+
+        headers = [(b"x-forgepath-expected-snapshot-id", str(expected).encode())] if expected else []
+        request = Request({"type": "http", "headers": headers, "app": SimpleNamespace(state=SimpleNamespace())},
+                          receive)
+        async with sessions() as db:
+            return await upload_project_snapshot(project_id, request, SimpleNamespace(id=owner_id), db)
+
+    try:
+        async with engine.begin() as db:
+            await _insert_user(db, one)
+            await _insert_user(db, two)
+            await db.execute(Project.__table__.insert(), [
+                {"id": project_id, "user_id": owner["id"], "name": "Snapshot test"}
+                for project_id, owner in zip(project_ids, (one, two), strict=True)
+            ])
+        await rollback_publication(project_ids[0])
+        assert await asyncio.to_thread(store.read_manifest, one["id"], project_ids[0]) is None
+        results = await asyncio.gather(upload(project_ids[0], one["id"]), upload(project_ids[1], two["id"]),
+                                       return_exceptions=True)
+        assert sum(isinstance(result, HTTPException) and result.status_code == 413 for result in results) == 1
+        winner = next(i for i, result in enumerate(results) if not isinstance(result, BaseException))
+        owner, foreign = ((one, two) if winner == 0 else (two, one))
+        project_id, receipt = project_ids[winner], results[winner]
+        store._reader().dispose()
+        manifest = await asyncio.to_thread(store.read_manifest, owner["id"], project_id)
+        assert str(manifest.snapshot_id) == receipt["snapshot_id"]
+        assert manifest.sha256 == receipt["sha256"]
+        assert (await upload(project_id, owner["id"], manifest.snapshot_id))["snapshot_id"] == receipt["snapshot_id"]
+        with pytest.raises(HTTPException) as stale:
+            await upload(project_id, owner["id"], uuid4())
+        assert stale.value.status_code == 409
+        assert await asyncio.to_thread(store.read_sources, owner["id"], project_id, manifest.snapshot_id) == [
+            ("main.py", "answer = 42\n"),
+        ]
+        assert await asyncio.to_thread(store.read_manifest, foreign["id"], project_id) is None
+        with pytest.raises(SnapshotValidationError):
+            await asyncio.to_thread(store.read_sources, foreign["id"], project_id, manifest.snapshot_id)
+        async with engine.begin() as db:
+            await db.execute(Project.__table__.delete().where(Project.id == project_id))
+        assert await asyncio.to_thread(store.list_versions, owner["id"], project_id) == set()
+        async with sessions() as db:
+            assert await db.scalar(select(store.ProjectSnapshot.id).where(
+                store.ProjectSnapshot.project_id == project_id,
+            )) is None
+    finally:
+        store._reader().dispose()
+        store._reader.cache_clear()
+        async with engine.begin() as db:
+            await db.execute(User.__table__.delete().where(User.id.in_([one["id"], two["id"]])))
+        await engine.dispose()
+
+
+@pytest.mark.anyio
 async def test_platform_quota_contention_and_rollover(migrated_database, monkeypatch):
     import asyncio
     from app.core.ai_usage_context import ai_usage_context

@@ -58,7 +58,7 @@ def pending_projects(root: Path) -> list[tuple[UUID, UUID]]:
 
 async def recover_snapshot_publications():
     """Called during API startup, under exclusive API storage ownership."""
-    if not settings.project_snapshot_directory:
+    if settings.project_snapshot_backend != "filesystem" or not settings.project_snapshot_directory:
         return
     root = await asyncio.to_thread(_storage_root)
     for owner, project in await asyncio.to_thread(pending_projects, root):

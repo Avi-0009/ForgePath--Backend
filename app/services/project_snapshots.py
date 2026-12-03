@@ -144,6 +144,8 @@ def _prepare(snapshot: SourceSnapshot) -> tuple[list[tuple[PurePosixPath, bytes]
             raise SnapshotValidationError("Codebase exceeds the snapshot size limit")
         files.append((path, data))
     files.sort(key=lambda entry: entry[0].as_posix())
+    if any(parent.as_posix().casefold() in seen for path, _ in files for parent in path.parents):
+        raise SnapshotValidationError("A source file is also a parent directory")
 
     asset_paths = tuple(sorted(
         _safe_svg_path(path).as_posix()
@@ -282,6 +284,9 @@ def _project_directory(user_id: UUID, project_id: UUID, *, read_only: bool = Fal
 
 def list_project_snapshot_ids(user_id: UUID, project_id: UUID) -> set[UUID]:
     """Enumerate only version directories belonging to this exact project."""
+    if settings.project_snapshot_backend == "postgresql":
+        from app.services.postgres_snapshots import list_versions
+        return list_versions(user_id, project_id)
     directory = _project_directory(user_id, project_id)
     if not directory.exists():
         return set()
@@ -388,6 +393,9 @@ def store_snapshot(user_id: UUID, project_id: UUID, snapshot: SourceSnapshot) ->
 
 
 def read_snapshot_manifest(user_id: UUID, project_id: UUID, *, read_only: bool = False) -> SnapshotManifest | None:
+    if settings.project_snapshot_backend == "postgresql":
+        from app.services.postgres_snapshots import read_manifest
+        return read_manifest(user_id, project_id)
     project_directory = _project_directory(user_id, project_id, read_only=read_only)
     pointer = project_directory / "CURRENT"
     for directory in (project_directory.parent, project_directory):
@@ -426,6 +434,9 @@ def read_snapshot_sources(
     user_id: UUID, project_id: UUID, snapshot_id: UUID, *, read_only: bool = False,
 ) -> list[tuple[str, str]]:
     """Read a pinned immutable snapshot; refuse links and changed contents."""
+    if settings.project_snapshot_backend == "postgresql":
+        from app.services.postgres_snapshots import read_sources
+        return read_sources(user_id, project_id, snapshot_id)
     root = _project_directory(user_id, project_id, read_only=read_only) / str(snapshot_id)
     if (
         root.is_symlink()

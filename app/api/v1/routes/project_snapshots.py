@@ -13,6 +13,7 @@ from typing import Annotated
 from uuid import UUID
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.project_review_task import ProjectReviewTask
@@ -30,6 +31,7 @@ from app.services.project_snapshots import (
     resolve_snapshot_publication,
 )
 from app.services.snapshot_recovery import durable_io
+from app.services.postgres_snapshots import SnapshotQuotaExceeded, encode_snapshot, stage_snapshot
 from app.services.project_semantic_index import index_lifecycle_lock, remove_project_semantic_indexes
 from app.services.project_patch_reconciliation import find_applied_patch_task_ids
 from app.services.bound_patch_upload import parse_patch_precondition, verify_bound_patch_upload
@@ -115,13 +117,16 @@ async def upload_project_snapshot(
     )
     cleanup_pending = False
     journal_possible = False
+    postgres_storage = settings.project_snapshot_backend == "postgresql"
+    encoded = await asyncio.to_thread(encode_snapshot, prepared) if postgres_storage else None
     try:
         # Same lock ordering as project deletion: project row, then lifecycle.
         # Recheck ownership/archival state after the body is completely ready.
         project = await _owned_project(db, owner_id, project_id, lock=True)
         async with index_lifecycle_lock:
             # Reconcile any prior interrupted request using the locked DB row.
-            await durable_io(resolve_snapshot_publication, owner_id, project_id, project.snapshot_publication_id)
+            if not postgres_storage:
+                await durable_io(resolve_snapshot_publication, owner_id, project_id, project.snapshot_publication_id)
             current = await asyncio.to_thread(read_snapshot_manifest, owner_id, project_id)
             if expected_snapshot == "missing" and current is not None:
                 raise HTTPException(409, "A snapshot already exists. Refresh the project before restoring.")
@@ -151,9 +156,12 @@ async def upload_project_snapshot(
             if patch_precondition is not None and patch_precondition[0] not in applied_ids:
                 raise HTTPException(409, "The exact approved patch was not present in the submitted source.")
 
-            manifest = await durable_io(stage_prepared_snapshot, owner_id, project_id, prepared)
+            if encoded is not None:
+                manifest = await stage_snapshot(db, project, current, prepared, encoded)
+            else:
+                manifest = await durable_io(stage_prepared_snapshot, owner_id, project_id, prepared)
             previous_id = current.snapshot_id if current is not None else None
-            if manifest.snapshot_id != previous_id:
+            if not postgres_storage and manifest.snapshot_id != previous_id:
                 # Mark possible before the I/O: a disk error after atomic
                 # replacement may still have created the durable journal.
                 journal_possible = True
@@ -199,6 +207,9 @@ async def upload_project_snapshot(
         # locks. Session teardown rolls back uncommitted DB state; if commit
         # was ambiguous, the journal remains for startup/next upload.
         raise
+    except SnapshotQuotaExceeded as exc:
+        await db.rollback()
+        raise HTTPException(413, str(exc)) from None
     except HTTPException:
         await _resolve_failed_upload(db, owner_id, project_id, journal_possible)
         raise

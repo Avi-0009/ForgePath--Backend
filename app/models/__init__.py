@@ -7,6 +7,7 @@ from app.models.agent_workflow_history import AgentWorkflowHistory
 from app.models.ai_usage_event import AIUsageEvent
 from app.models.agent_test_run import AgentTestRun
 from app.models.project import Project
+from app.models.project_snapshot import ProjectSnapshot
 from app.models.user_ai_configuration import UserAIConfiguration
 from app.models.project_review import ProjectReview
 from app.models.project_review_task import ProjectReviewTask
@@ -22,6 +23,7 @@ __all__ = [
     "AIUsageEvent",
     "AgentTestRun",
     "Project",
+    "ProjectSnapshot",
     "UserAIConfiguration",
     "ProjectReview",
     "ProjectReviewTask",
