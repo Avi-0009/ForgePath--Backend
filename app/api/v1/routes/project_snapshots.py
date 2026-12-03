@@ -88,6 +88,8 @@ async def upload_project_snapshot(
     # Authenticate and authorize first, but do not lock a project or keep the
     # dependency's read transaction/connection during an untrusted slow upload.
     await _owned_project(db, owner_id, project_id)
+    if not settings.project_snapshot_uploads_enabled:
+        raise HTTPException(503, "Source snapshot uploads are temporarily unavailable. Try again later.")
     await db.rollback()
     declared_size = request.headers.get("content-length")
     if declared_size and (not declared_size.isdecimal() or int(declared_size) > MAX_REQUEST_BYTES):

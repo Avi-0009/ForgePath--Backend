@@ -133,6 +133,22 @@ def old_snapshot(s):
     return old
 
 
+def test_upload_pause_rejects_before_reading_source_without_hiding_current_snapshot(scenario, monkeypatch):
+    s = scenario
+    old = old_snapshot(s)
+    monkeypatch.setattr(settings, "project_snapshot_uploads_enabled", False)
+    request = Request(s.body, s.db)
+    user = SimpleNamespace(id=s.owner)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes.upload_project_snapshot(s.project_id, request, user, s.db))
+
+    assert exc.value.status_code == 503
+    assert not request.streamed
+    assert s.db.commits == 0
+    assert asyncio.run(routes.get_project_snapshot(s.project_id, user, s.db))["snapshot_id"] == str(old.snapshot_id)
+
+
 def test_upload_marks_exact_approved_patch_as_applied(scenario):
     s = scenario
     response = upload(s)
