@@ -1,6 +1,19 @@
 # ForgePath backend
 
+![ForgePath backend banner](docs/images/forgepath-banner.png)
+
+[![Python](https://img.shields.io/badge/Python-3.13-3776AB)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688)](https://fastapi.tiangolo.com/)
+[![PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-4169E1)](https://www.postgresql.org/)
+[![Docker](https://img.shields.io/badge/Sandbox-Docker-2496ED)](https://www.docker.com/)
+
+[Live application](https://forgepath-frontend.vercel.app) · [Swagger API](https://forgepath-backend.onrender.com/docs) · [Frontend repository](https://github.com/Avi-0009/ForgePath--Frontend) · [Beta release notes](docs/releases/v0.1.0-beta.md)
+
 ForgePath turns a local folder into a versioned engineering workspace. The API accepts an owned snapshot, records review findings and tracks a proposed fix from planning through sandbox tests and human approval. The browser holds permission to the original folder. Uploaded project IDs identify database records and private snapshots.
+
+The hosted beta runs the API on Render and PostgreSQL on Neon. The API and database health endpoints respond on the public deployment. Durable source storage and hosted review and test workers are outstanding. Use the local stack for a persistent engineering workflow.
+
+Set `PROJECT_REVIEW_SUBMISSIONS_ENABLED=false` and `PROJECT_TEST_SUBMISSIONS_ENABLED=false` on deployments without their respective workers. Disabled submissions return HTTP 503 for new jobs. Existing history remains available. Keep `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS=false` on the hosted API.
 
 ## Architecture
 

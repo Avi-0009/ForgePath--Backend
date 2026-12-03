@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.project_review import ProjectReview
@@ -69,7 +70,13 @@ async def start_project_review(
         .limit(1)
     )
     existing = previous.scalar_one_or_none()
-    if existing and existing.status in {"queued", "running", "completed", "partial"}:
+    if existing and existing.status in {"running", "completed", "partial"}:
+        await db.commit()
+        return _result(existing)
+
+    if not settings.project_review_submissions_enabled:
+        raise HTTPException(503, "Initial project reviews are unavailable on this deployment.")
+    if existing and existing.status == "queued":
         await db.commit()
         return _result(existing)
 

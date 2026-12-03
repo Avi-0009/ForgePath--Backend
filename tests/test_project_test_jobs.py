@@ -80,6 +80,26 @@ def test_jobs_persist_deduplicate_and_cancel(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_disabled_submissions_preserve_history_and_idempotent_replays(tmp_path, monkeypatch):
+    source = manifest(monkeypatch)
+
+    async def scenario():
+        async with database(tmp_path) as (sessions, user, project):
+            request = payload(source.snapshot_id)
+            async with sessions() as db:
+                original_id = (await routes.submit_job(project, request, user, db)).id
+            monkeypatch.setattr(routes.settings, "project_test_submissions_enabled", False)
+            async with sessions() as db:
+                assert (await routes.submit_job(project, request, user, db)).id == original_id
+                with pytest.raises(HTTPException) as error:
+                    await routes.submit_job(project, payload(source.snapshot_id), user, db)
+                assert error.value.status_code == 503
+                rows = await routes.list_jobs(project, user, db, limit=25, offset=0)
+                assert [job.id for job in rows] == [original_id]
+
+    asyncio.run(scenario())
+
+
 def test_job_conflicts_and_stale_snapshot(tmp_path, monkeypatch):
     source = manifest(monkeypatch)
     async def scenario():

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_current_user_with_usage_context
 from app.core.ai_provider import AIProviderError, generate_completion
+from app.core.config import settings
 from app.core.ai_usage_context import ai_usage_context
 from app.services.platform_quota import PlatformQuotaError
 from app.services.test_execution.failure_investigation import (
@@ -159,6 +160,8 @@ async def submit_job(project_id: UUID, payload: SubmitTestJob,
         ):
             raise HTTPException(409, "This request ID was already used with different execution settings.")
         return previous
+    if not settings.project_test_submissions_enabled:
+        raise HTTPException(503, "Test Lab execution is unavailable on this deployment.")
     if project.status != "ready":
         raise HTTPException(409, "Project is not ready for execution.")
     manifest = await current_manifest(user.id, project_id)

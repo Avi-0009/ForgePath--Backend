@@ -1,6 +1,7 @@
 """Offline lease SQL and worker behavior checks; no model or database connections."""
 import asyncio
 import pytest
+from fastapi import HTTPException
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -8,6 +9,33 @@ from uuid import uuid4
 from sqlalchemy.dialects import postgresql
 from app.services import project_review_agent as worker
 from app.services.project_review_jobs import expire_reviews, write_owned_review
+from app.api.v1.routes import project_reviews as routes
+
+
+def test_disabled_review_submissions_do_not_enqueue(monkeypatch):
+    async def check():
+        snapshot_id = uuid4()
+        user = SimpleNamespace(id=uuid4())
+        project = SimpleNamespace(status="ready")
+        db = SimpleNamespace(
+            execute=AsyncMock(side_effect=[
+                None,
+                SimpleNamespace(scalar_one_or_none=lambda: project),
+                SimpleNamespace(scalar_one_or_none=lambda: None),
+            ]),
+            add=AsyncMock(),
+            commit=AsyncMock(),
+        )
+        monkeypatch.setattr(routes.settings, "project_review_submissions_enabled", False)
+        monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(snapshot_id=snapshot_id))
+        monkeypatch.setattr(routes, "expire_reviews", AsyncMock())
+        with pytest.raises(HTTPException) as error:
+            await routes.start_project_review(uuid4(), user, db)
+        assert error.value.status_code == 503
+        db.add.assert_not_called()
+        db.commit.assert_not_awaited()
+
+    asyncio.run(check())
 
 
 def test_claim_and_progress_are_fenced_by_token_status_and_database_time():
