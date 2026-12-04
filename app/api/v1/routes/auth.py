@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user
 from app.core.security import create_access_token
+from app.core.private_beta import email_admitted
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.auth import (
@@ -60,6 +61,8 @@ async def signup(
     payload: SignupRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> User:
+    if not email_admitted(str(payload.email)):
+        raise HTTPException(403, "Registration is restricted to approved beta accounts.")
     try:
         return await register_user(db, payload)
     except AccountAlreadyExistsError as exc:
@@ -90,6 +93,8 @@ async def login(
 ) -> TokenResponse:
     try:
         user = await authenticate_user(db, payload)
+        if settings.forgepath_private_beta_emails and not email_admitted(user.email):
+            raise InvalidCredentialsError
     except InvalidCredentialsError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -205,7 +210,9 @@ async def refresh_access_token(
         rotated.session.user_id,
     )
 
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or (
+        settings.forgepath_private_beta_emails and not email_admitted(user.email)
+    ):
         await revoke_auth_session(db, rotated.refresh_token)
         raise unauthorized
 

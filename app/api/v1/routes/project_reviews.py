@@ -15,9 +15,11 @@ from app.db.session import get_db
 from app.models.project import Project
 from app.models.project_review import ProjectReview
 from app.models.user import User
+from app.models.user_ai_configuration import UserAIConfiguration
 from app.services.project_review_agent import MAX_AI_CALLS, MAX_OUTPUT_TOKENS_PER_CALL
 from app.services.project_snapshots import SnapshotConfigurationError, read_snapshot_manifest
-from app.services.project_review_jobs import expire_reviews
+from app.services.project_review_jobs import expire_reviews, lock_beta_review_queue
+from app.services.project_review_readiness import hosted_worker_ready
 
 
 router = APIRouter(prefix="/projects", tags=["Project Reviews"])
@@ -47,6 +49,9 @@ async def start_project_review(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict:
     """Queue one bounded review per user, reusing same-snapshot results."""
+    private_beta = bool(settings.forgepath_private_beta_emails)
+    if private_beta:
+        await lock_beta_review_queue(db)
     # Serialize concurrent requests from the same user across projects.
     await db.execute(select(User).where(User.id == user.id).with_for_update())
     result = await db.execute(select(Project).where(Project.id == project_id, Project.user_id == user.id).with_for_update())
@@ -60,7 +65,7 @@ async def start_project_review(
     if snapshot is None:
         raise HTTPException(409, "Upload a source snapshot before reviewing")
 
-    await expire_reviews(db, user.id)
+    await expire_reviews(db, None if private_beta else user.id)
 
     previous = await db.execute(
         select(ProjectReview)
@@ -80,12 +85,21 @@ async def start_project_review(
         await db.commit()
         return _result(existing)
 
+    if private_beta:
+        if not hosted_worker_ready():
+            raise HTTPException(503, "The hosted review worker is not ready. Try again shortly.")
+        provider = await db.scalar(select(UserAIConfiguration.provider).where(UserAIConfiguration.user_id == user.id))
+        if provider != "openai":
+            raise HTTPException(409, "Configure a personal OpenAI provider before submitting a beta review.")
+
+    scope = () if private_beta else (ProjectReview.user_id == user.id,)
     other = await db.execute(
-        select(ProjectReview.id).where(ProjectReview.user_id == user.id,
+        select(ProjectReview.id).where(*scope,
             ProjectReview.status.in_(["queued", "running"])).limit(1)
     )
     if other.scalar_one_or_none() is not None:
-        raise HTTPException(409, "Another review is already running for this account")
+        detail = "Another beta review is already active" if private_beta else "Another review is already running for this account"
+        raise HTTPException(409, detail)
 
     review = ProjectReview(
         user_id=user.id,

@@ -105,6 +105,16 @@ def test_duplicate_or_expired_worker_never_reads_sources_or_calls_ai(monkeypatch
     completion.assert_not_awaited()
 
 
+def test_private_beta_worker_does_not_fall_back_to_platform(monkeypatch):
+    writes = AsyncMock(return_value=True)
+    completion = setup_worker(monkeypatch, writes)
+    monkeypatch.setattr(worker.settings, "forgepath_private_beta_emails", ["beta-reviewer@example.com"])
+    monkeypatch.setattr(worker, "_beta_reviewer_admitted", AsyncMock(return_value=True))
+    run_worker()
+    completion.assert_not_awaited()
+    assert writes.await_args_list[-1].kwargs["status"] == "failed"
+
+
 def test_lost_lease_stops_before_paid_call(monkeypatch):
     completion = setup_worker(monkeypatch, AsyncMock(side_effect=[True, True, False]))
     run_worker()

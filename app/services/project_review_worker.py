@@ -7,11 +7,14 @@ import argparse
 import logging
 import signal
 import sys
+from contextlib import suppress
+from pathlib import Path
 
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.services.project_review_agent import run_initial_review
 from app.services.project_review_jobs import claim_next_review
+from app.services.project_review_readiness import hosted_worker_ready, publish_hosted_readiness
 
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,9 @@ async def run_forever(*, pause_when_disabled: bool = False) -> None:
             if pause_when_disabled and not settings.project_review_submissions_enabled:
                 await asyncio.sleep(IDLE_SECONDS)
                 continue
+            if pause_when_disabled and not hosted_worker_ready():
+                await asyncio.sleep(IDLE_SECONDS)
+                continue
             processed = await process_once()
             if not processed:
                 await asyncio.sleep(IDLE_SECONDS)
@@ -46,11 +52,16 @@ async def run_forever(*, pause_when_disabled: bool = False) -> None:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument("--pause-when-disabled", action="store_true")
     arguments = parser.parse_args()
 
     async def _run_until_stopped():
+        heartbeat = (
+            asyncio.create_task(publish_hosted_readiness(Path(settings.project_review_heartbeat_path)))
+            if settings.project_review_heartbeat_path else None
+        )
         worker = asyncio.create_task(run_forever(pause_when_disabled=arguments.pause_when_disabled))
         loop = asyncio.get_running_loop()
         if hasattr(signal, "SIGTERM") and not sys.platform.startswith("win"):
@@ -59,6 +70,11 @@ if __name__ == "__main__":
             await worker
         except asyncio.CancelledError:
             pass
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
 
     try:
         asyncio.run(_run_until_stopped())

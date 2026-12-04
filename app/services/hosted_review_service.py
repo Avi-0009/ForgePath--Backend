@@ -1,8 +1,11 @@
 """Opt-in Linux process supervisor for a single hosted API and review worker."""
 import asyncio
 import logging
+import os
 import signal
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from app.core.config import settings
 
@@ -33,6 +36,12 @@ async def _stop(children):
 
 
 async def supervise(shutdown):
+    with TemporaryDirectory(prefix="forgepath-review-") as directory:
+        heartbeat_path = str(Path(directory) / "heartbeat")
+        return await _supervise(shutdown, heartbeat_path)
+
+
+async def _supervise(shutdown, heartbeat_path):
     children = []
     waits = []
     try:
@@ -40,7 +49,10 @@ async def supervise(shutdown):
             ("api", ("uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1")),
             ("review-worker", ("app.services.project_review_worker", "--pause-when-disabled")),
         ):
-            child = await asyncio.create_subprocess_exec(sys.executable, "-B", "-m", *args)
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", "-m", *args,
+                env={**os.environ, "PROJECT_REVIEW_HEARTBEAT_PATH": heartbeat_path},
+            )
             children.append(child)
             waits.append(asyncio.create_task(child.wait(), name=name))
             logger.info("Hosted service child started: %s", name)
@@ -54,6 +66,7 @@ async def supervise(shutdown):
         return 1
     finally:
         await _stop(children)
+        logger.info("Hosted service children stopped (exit codes: %s)", [child.returncode for child in children])
         for task in waits:
             task.cancel()
         await asyncio.gather(*waits, return_exceptions=True)
@@ -64,6 +77,8 @@ async def main():
         raise SystemExit("Hosted review supervision requires PostgreSQL snapshot storage.")
     if settings.project_test_submissions_enabled or settings.forgepath_allow_direct_project_tests:
         raise SystemExit("Hosted review supervision requires Test Lab submissions and direct execution disabled.")
+    if settings.project_review_submissions_enabled and not settings.forgepath_private_beta_emails:
+        raise SystemExit("Hosted review submissions require an explicit private beta allowlist.")
     loop = asyncio.get_running_loop()
     shutdown = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

@@ -10,6 +10,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decode_access_token
+from app.core.config import settings
+from app.core.private_beta import email_admitted
 from app.core.ai_usage_context import ai_usage_context
 from app.core.user_ai_context import user_ai_choice
 from app.services.user_ai_configuration import load_user_ai_choice
@@ -26,9 +28,15 @@ from app.services.workspace import (
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
+BETA_ACCOUNT_PATHS = frozenset({
+    "/api/v1/auth/me",
+    "/api/v1/auth/email-verification/request",
+    "/api/v1/auth/email-verification/verify",
+})
 
 
 async def get_current_user(
+    request: Request,
     credentials: Annotated[
         HTTPAuthorizationCredentials | None,
         Depends(bearer_scheme),
@@ -69,6 +77,8 @@ async def get_current_user(
 
     if user is None or not user.is_active:
         raise unauthorized
+    if settings.forgepath_private_beta_emails and not email_admitted(user.email):
+        raise unauthorized
 
     auth_session = await get_session_by_id(db, session_id)
 
@@ -79,6 +89,13 @@ async def get_current_user(
         or auth_session.expires_at <= datetime.now(timezone.utc)
     ):
         raise unauthorized
+
+    if (
+        settings.forgepath_private_beta_emails
+        and not user.is_email_verified
+        and request.url.path not in BETA_ACCOUNT_PATHS
+    ):
+        raise HTTPException(403, "Verify your approved email before using the private beta.")
 
     return user
 

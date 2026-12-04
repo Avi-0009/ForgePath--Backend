@@ -1,27 +1,35 @@
 """PostgreSQL queue and leases for bounded project-review attempts."""
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.project import Project
 from app.models.project_review import ProjectReview
+from app.core.config import settings
 
 LEASE_SECONDS = 600
 CALL_TIMEOUT_SECONDS = 240
 INTERRUPTED_MESSAGE = "Review interrupted. Confirm a new review to retry; additional AI charges may apply."
+REVIEW_QUEUE_LOCK = 816572419330508227
 
 
-async def expire_reviews(db: AsyncSession, user_id: UUID) -> None:
+async def lock_beta_review_queue(db: AsyncSession) -> None:
+    """Serialize beta admission and claims across PostgreSQL processes."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": REVIEW_QUEUE_LOCK})
+
+
+async def expire_reviews(db: AsyncSession, user_id: UUID | None) -> None:
     """Release unpaid queued claims and stop expired paid attempts."""
+    scope = () if user_id is None else (ProjectReview.user_id == user_id,)
     await db.execute(update(ProjectReview).where(
-        ProjectReview.user_id == user_id,
+        *scope,
         ProjectReview.status == "queued",
         ProjectReview.lease_token.is_not(None),
         or_(ProjectReview.lease_expires_at.is_(None), ProjectReview.lease_expires_at <= func.now()),
     ).values(lease_token=None, lease_expires_at=None))
     await db.execute(update(ProjectReview).where(
-        ProjectReview.user_id == user_id,
+        *scope,
         ProjectReview.status == "running",
         or_(ProjectReview.lease_expires_at.is_(None), ProjectReview.lease_expires_at <= func.now()),
     ).values(status="interrupted", lease_expires_at=None, error_message=INTERRUPTED_MESSAGE))
@@ -31,11 +39,22 @@ async def claim_next_review(
     db: AsyncSession,
 ) -> tuple[UUID, UUID, UUID, UUID, UUID] | None:
     """Claim one queued review without allowing two workers to share it."""
-    await db.execute(update(ProjectReview).where(
-        ProjectReview.status == "queued",
-        ProjectReview.lease_token.is_not(None),
-        or_(ProjectReview.lease_expires_at.is_(None), ProjectReview.lease_expires_at <= func.now()),
-    ).values(lease_token=None, lease_expires_at=None))
+    if settings.forgepath_private_beta_emails:
+        await lock_beta_review_queue(db)
+        await expire_reviews(db, None)
+        occupied = await db.scalar(select(ProjectReview.id).where(or_(
+            ProjectReview.status == "running",
+            (ProjectReview.status == "queued") & ProjectReview.lease_token.is_not(None),
+        )).limit(1))
+        if occupied is not None:
+            await db.commit()
+            return None
+    else:
+        await db.execute(update(ProjectReview).where(
+            ProjectReview.status == "queued",
+            ProjectReview.lease_token.is_not(None),
+            or_(ProjectReview.lease_expires_at.is_(None), ProjectReview.lease_expires_at <= func.now()),
+        ).values(lease_token=None, lease_expires_at=None))
 
     review = (
         await db.execute(
@@ -58,7 +77,7 @@ async def claim_next_review(
 
     token = uuid4()
     review.lease_token = token
-    review.lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=LEASE_SECONDS)
+    review.lease_expires_at = func.now() + timedelta(seconds=LEASE_SECONDS)
     result = (
         review.id,
         review.user_id,

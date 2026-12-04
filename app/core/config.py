@@ -139,6 +139,13 @@ class Settings(BaseSettings):
     project_snapshot_global_quota_bytes: PositiveInt | None = None
     project_review_submissions_enabled: bool = True
     project_test_submissions_enabled: bool = True
+    forgepath_private_beta_emails: list[EmailStr] = Field(default_factory=list, max_length=4)
+    project_review_heartbeat_path: str | None = None
+
+    @field_validator("forgepath_private_beta_emails")
+    @classmethod
+    def normalize_beta_emails(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(value.lower() for value in values))
 
     @property
     def workspace_root_list(self) -> list[str]:

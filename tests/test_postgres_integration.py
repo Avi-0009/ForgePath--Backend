@@ -385,6 +385,78 @@ async def test_auth_rate_limit_is_shared_across_postgres_sessions(migrated_datab
 
 
 @pytest.mark.anyio
+async def test_beta_review_admission_and_worker_claim_are_global(migrated_database, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from sqlalchemy import select, update
+    from app.api.v1.routes import project_reviews as routes
+    from app.models.project import Project
+    from app.models.project_review import ProjectReview
+    from app.models.user_ai_configuration import UserAIConfiguration
+    from app.services.project_review_jobs import claim_next_review, write_owned_review
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    accounts = [_user_values(prefix="beta"), _user_values(prefix="beta")]
+    projects = [uuid4(), uuid4()]
+    snapshots = dict(zip(projects, (uuid4(), uuid4()), strict=True))
+    monkeypatch.setattr(routes.settings, "forgepath_private_beta_emails", [a["email"] for a in accounts])
+    monkeypatch.setattr(routes, "hosted_worker_ready", lambda: True)
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda _owner, project: SimpleNamespace(snapshot_id=snapshots[project]))
+
+    async def submit(i):
+        async with sessions() as db:
+            return await routes.start_project_review(projects[i], SimpleNamespace(id=accounts[i]["id"]), db)
+
+    async def claim():
+        async with sessions() as db:
+            return await claim_next_review(db)
+
+    try:
+        async with engine.begin() as db:
+            for account in accounts:
+                await _insert_user(db, account)
+        async with sessions.begin() as db:
+            for account, project in zip(accounts, projects, strict=True):
+                db.add(Project(id=project, user_id=account["id"], name="Beta project", status="ready"))
+                db.add(UserAIConfiguration(user_id=account["id"], provider="openai",
+                                           model_identifier="fixture", encrypted_api_key="fixture"))
+
+        outcomes = await asyncio.gather(submit(0), submit(1), return_exceptions=True)
+        assert sum(isinstance(v, HTTPException) and v.status_code == 409 for v in outcomes) == 1
+        accepted = next(v for v in outcomes if isinstance(v, dict))
+        ready_index = next(i for i, v in enumerate(outcomes) if v is accepted)
+        # Exercise the worker guard with another legacy queued row, as can
+        # happen before a private beta deployment drains older queue entries.
+        other = 1 - ready_index
+        async with sessions.begin() as db:
+            db.add(ProjectReview(user_id=accounts[other]["id"], project_id=projects[other],
+                                 snapshot_id=snapshots[projects[other]], status="queued", findings=[]))
+
+        claims = [v for v in await asyncio.gather(claim(), claim()) if v is not None]
+        assert len(claims) == 1
+        first = claims[0]
+        async with sessions() as db:
+            assert await write_owned_review(db, first[0], first[4], claim=True, status="running", ai_calls=1)
+        assert await claim() is None
+
+        async with sessions.begin() as db:
+            await db.execute(update(ProjectReview).where(ProjectReview.id == first[0])
+                             .values(lease_expires_at=text("now() - interval '1 second'")))
+        second = await claim()
+        assert second is not None and second[0] != first[0]
+        async with sessions() as db:
+            interrupted = await db.scalar(select(ProjectReview).where(ProjectReview.id == first[0]))
+            assert interrupted.status == "interrupted" and interrupted.ai_calls == 1
+            assert not await write_owned_review(db, first[0], first[4], status="completed")
+    finally:
+        async with engine.begin() as db:
+            await db.execute(User.__table__.delete().where(User.id.in_([a["id"] for a in accounts])))
+        await engine.dispose()
+
+
+@pytest.mark.anyio
 async def test_project_review_worker_claim_is_exclusive(migrated_database):
     """Two review workers cannot claim the same queued paid operation."""
     import asyncio
