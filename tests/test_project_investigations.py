@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import project_investigations as routes
-from app.schemas.code_review import CodeReviewResponse
+from app.schemas.code_review import CodeReviewResponse, ReviewFinding
 
 
 class FakeDB:
@@ -95,6 +95,47 @@ def test_review_uses_selected_source_and_bounded_related_context(monkeypatch):
     assert result.relative_path == "app/main.py"
     assert captured[0][0].code == "def run():\n    return True"
     assert result.review.summary == "Okay"
+
+
+@pytest.mark.parametrize(("evidence", "expected"), [
+    ("for line in lines:\n    inventory.reserve(line)", (3, 4)),
+    ("inventory.reserve(line)", (None, None)),
+    ("inventory.restore(line)", (None, None)),
+    ("reserve(line)", (None, None)),
+])
+def test_file_investigation_derives_lines_from_unique_selected_source(monkeypatch, evidence, expected):
+    project_id, snapshot_id = uuid4(), uuid4()
+    source = (
+        "def checkout(lines):\r\n"
+        "    check(lines)\r\n"
+        "    for line in lines:\r\n"
+        "        inventory.reserve(line)\r\n"
+        "    inventory.reserve(line)\r\n"
+    )
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: SimpleNamespace(
+        snapshot_id=snapshot_id, sha256="snapshot-sha",
+    ))
+    monkeypatch.setattr(routes, "read_snapshot_sources", lambda *_: [
+        ("checkout.py", source), ("related.py", "inventory.restore(line)"),
+    ])
+
+    async def fake_review(*args, **kwargs):
+        return CodeReviewResponse(summary="Checkout review", findings=[ReviewFinding(
+            severity="high", category="correctness", title="Partial inventory reservation",
+            line_start=1, line_end=2, evidence=evidence, explanation="A later reservation can fail.",
+        )])
+
+    monkeypatch.setattr(routes, "review_code", fake_review)
+    result = asyncio.run(routes.investigate_project_file(
+        project_id, routes.ProjectInvestigationRequest(
+            relative_path="checkout.py", expected_snapshot_id=snapshot_id,
+        ),
+        SimpleNamespace(id=uuid4()), FakeDB(project_id),
+    ))
+    finding = result.review.findings[0]
+    assert (finding.line_start, finding.line_end) == expected
+    if expected[0] is not None:
+        assert finding.evidence == "    for line in lines:\n        inventory.reserve(line)"
 
 
 def test_review_rejects_snapshot_mismatch_before_ai(monkeypatch):

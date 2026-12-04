@@ -17,7 +17,7 @@ from app.core.ai_usage_context import ai_usage_context
 from app.db.session import get_db
 from app.models.project import Project
 from app.models.user import User
-from app.schemas.code_review import CodeReviewFileResponse, CodeReviewRequest, ReviewMode
+from app.schemas.code_review import CodeReviewFileResponse, CodeReviewRequest, CodeReviewResponse, ReviewMode
 from app.services.code_review import CodeReviewError, review_code
 from app.services.project_code_search import MAX_QUERY_CHARS, search_snapshot_sources
 from app.services.project_investigation_context import (
@@ -191,6 +191,27 @@ async def list_investigation_files(
     }
 
 
+def _ground_file_findings(review: CodeReviewResponse, source: str) -> None:
+    """Derive locations from unique contiguous source lines, ignoring display indentation."""
+    source_lines = source.splitlines()
+    normalized_source = "\n" + "\n".join(line.strip() for line in source_lines) + "\n"
+    for finding in review.findings:
+        finding.line_start = finding.line_end = None
+        quote_lines = finding.evidence.strip().splitlines()
+        if not quote_lines:
+            continue
+        quote = "\n" + "\n".join(line.strip() for line in quote_lines) + "\n"
+        offset = normalized_source.find(quote)
+        # Start one character later so overlapping matches also count as ambiguous.
+        if offset < 0 or normalized_source.find(quote, offset + 1) >= 0:
+            continue
+        start = normalized_source.count("\n", 0, offset)
+        end = start + len(quote_lines)
+        finding.line_start = start + 1
+        finding.line_end = end
+        finding.evidence = "\n".join(source_lines[start:end])
+
+
 @router.post("/{project_id}/investigation", response_model=CodeReviewFileResponse)
 async def investigate_project_file(
     project_id: UUID,
@@ -250,6 +271,7 @@ async def investigate_project_file(
             or current.sha256 != manifest.sha256):
         raise HTTPException(409, "Project snapshot changed during investigation. Nothing was returned")
 
+    _ground_file_findings(reviewed, selected)
     return CodeReviewFileResponse(
         relative_path=path,
         language=PurePosixPath(path).suffix.lstrip(".") or None,
