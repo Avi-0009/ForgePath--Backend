@@ -8,6 +8,29 @@ from app.services import project_review_worker as worker
 from app.services import project_review_readiness as readiness
 
 
+@pytest.mark.parametrize(("queue", "direct", "runners", "private", "error"), [
+    (False, False, {"pytest", "npm", "go"}, False, None),
+    (True, False, {"pytest"}, True, None),
+    (True, False, {"pytest", "npm"}, True, "pytest-only"),
+    (True, False, set(), True, "pytest-only"),
+    (True, False, {"pytest"}, False, "private beta allowlist"),
+    (True, True, {"pytest"}, True, "direct project test execution disabled"),
+    (False, True, {"pytest"}, True, "direct project test execution disabled"),
+])
+def test_hosted_supervisor_configuration(monkeypatch, queue, direct, runners, private, error):
+    monkeypatch.setattr(service.settings, "project_snapshot_backend", "postgresql")
+    monkeypatch.setattr(service.settings, "project_review_submissions_enabled", False)
+    monkeypatch.setattr(service.settings, "project_test_submissions_enabled", queue)
+    monkeypatch.setattr(service.settings, "forgepath_allow_direct_project_tests", direct)
+    monkeypatch.setattr(service.settings, "project_test_allowed_runners", frozenset(runners))
+    monkeypatch.setattr(service.settings, "forgepath_private_beta_emails", ["allowed@example.test"] if private else [])
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            service._validate_settings()
+    else:
+        service._validate_settings()
+
+
 class Child:
     def __init__(self):
         self.exited = asyncio.Event()

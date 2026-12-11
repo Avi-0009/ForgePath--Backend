@@ -72,13 +72,22 @@ async def _supervise(shutdown, heartbeat_path):
         await asyncio.gather(*waits, return_exceptions=True)
 
 
-async def main():
+def _validate_settings():
     if settings.project_snapshot_backend != "postgresql":
         raise SystemExit("Hosted review supervision requires PostgreSQL snapshot storage.")
-    if settings.project_test_submissions_enabled or settings.forgepath_allow_direct_project_tests:
-        raise SystemExit("Hosted review supervision requires Test Lab submissions and direct execution disabled.")
+    if settings.forgepath_allow_direct_project_tests:
+        raise SystemExit("Hosted review supervision requires direct project test execution disabled.")
     if settings.project_review_submissions_enabled and not settings.forgepath_private_beta_emails:
         raise SystemExit("Hosted review submissions require an explicit private beta allowlist.")
+    if settings.project_test_submissions_enabled:
+        if not settings.forgepath_private_beta_emails:
+            raise SystemExit("Hosted Test Lab submissions require an explicit private beta allowlist.")
+        if settings.project_test_allowed_runners != {"pytest"}:
+            raise SystemExit("Hosted Test Lab submissions require the pytest-only queue.")
+
+
+async def main():
+    _validate_settings()
     loop = asyncio.get_running_loop()
     shutdown = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

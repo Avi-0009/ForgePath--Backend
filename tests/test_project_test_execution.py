@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.testclient import TestClient
 
 from app.api.v1.routes import project_execution as routes
 from app.core.config import settings
@@ -124,6 +125,45 @@ def test_direct_execution_requires_local_opt_in(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(routes.run_project_tests(project_id, payload, SimpleNamespace(id=user_id), DB()))
     assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize(("runners", "queue", "direct"), [
+    (["pytest"], False, False),
+    (["go", "npm", "pytest"], True, True),
+])
+def test_owner_can_read_current_execution_capabilities(monkeypatch, runners, queue, direct):
+    user_id, project_id = uuid4(), uuid4()
+    monkeypatch.setattr(settings, "project_test_allowed_runners", frozenset(runners))
+    monkeypatch.setattr(settings, "project_test_submissions_enabled", queue)
+    monkeypatch.setattr(settings, "forgepath_allow_direct_project_tests", direct)
+    monkeypatch.setattr(routes, "execute_project_tests", lambda **_: pytest.fail("Capability read executed tests"))
+
+    class DB:
+        async def execute(self, query):
+            params = query.compile().params.values()
+            assert all(value in params for value in (user_id, project_id, "ready"))
+            return SimpleNamespace(scalar_one_or_none=lambda: project_id)
+
+    response = Response()
+    result = asyncio.run(routes.project_test_capabilities(project_id, response, SimpleNamespace(id=user_id), DB()))
+    assert result.model_dump() == {"queued_runners": runners, "queue_enabled": queue, "direct_enabled": direct}
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_execution_capabilities_require_owned_ready_project_and_authentication():
+    class DB:
+        async def execute(self, _):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+    project_id = uuid4()
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes.project_test_capabilities(project_id, Response(), SimpleNamespace(id=uuid4()), DB()))
+    assert exc.value.status_code == 404
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.get_db] = lambda: None
+    with TestClient(app) as client:
+        assert client.get(f"/projects/{project_id}/tests/capabilities").status_code == 401
 
 
 def test_route_requires_approval_and_rejects_host_paths():

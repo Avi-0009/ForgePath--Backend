@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,6 +56,38 @@ class ProjectTestResponse(BaseModel):
     finished_at: datetime
 
 
+class ProjectTestCapabilities(BaseModel):
+    queued_runners: list[Literal["pytest", "npm", "go"]]
+    queue_enabled: bool
+    direct_enabled: bool
+
+
+async def _require_ready_project(db: AsyncSession, project_id: UUID, user_id: UUID) -> None:
+    result = await db.execute(select(Project.id).where(
+        Project.id == project_id,
+        Project.user_id == user_id,
+        Project.status == "ready",
+    ))
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(404, "Project not found or not ready.")
+
+
+@router.get("/{project_id}/tests/capabilities", response_model=ProjectTestCapabilities)
+async def project_test_capabilities(
+    project_id: UUID,
+    response: Response,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> ProjectTestCapabilities:
+    await _require_ready_project(db, project_id, user.id)
+    response.headers["Cache-Control"] = "no-store"
+    return ProjectTestCapabilities(
+        queued_runners=sorted(settings.project_test_allowed_runners),
+        queue_enabled=settings.project_test_submissions_enabled,
+        direct_enabled=settings.forgepath_allow_direct_project_tests,
+    )
+
+
 @router.post("/{project_id}/tests/run", response_model=ProjectTestResponse)
 async def run_project_tests(
     project_id: UUID,
@@ -64,13 +96,7 @@ async def run_project_tests(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> ProjectTestResponse:
     user_id = user.id
-    found = await db.execute(select(Project.id).where(
-        Project.id == project_id,
-        Project.user_id == user_id,
-        Project.status == "ready",
-    ))
-    if found.scalar_one_or_none() is None:
-        raise HTTPException(404, "Project not found or not ready.")
+    await _require_ready_project(db, project_id, user_id)
     if not settings.forgepath_allow_direct_project_tests:
         raise HTTPException(409, "Direct execution is disabled. Queue tests in the dedicated Test Lab worker.")
     # Do not retain a database connection for the full test runtime.
