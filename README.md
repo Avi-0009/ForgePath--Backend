@@ -7,26 +7,24 @@
 [![PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-4169E1)](https://www.postgresql.org/)
 [![Docker](https://img.shields.io/badge/Sandbox-Docker-2496ED)](https://www.docker.com/)
 
-[Live application](https://forgepath-frontend.vercel.app) · [Swagger API](https://forgepath-backend.onrender.com/docs) · [Frontend repository](https://github.com/Avi-0009/ForgePath--Frontend) · [Beta release notes](docs/releases/v0.1.0-beta.md)
+[Live application](https://forgepath-frontend.vercel.app) · [Swagger API](https://forgepath-backend.onrender.com/docs) · [Frontend repository](https://github.com/Avi-0009/ForgePath--Frontend) · [Release history](docs/releases/v0.1.0-beta.md)
 
 ForgePath turns a local folder into a versioned engineering workspace. The API accepts an owned snapshot, records review findings and tracks a proposed fix from planning through sandbox tests and human approval. The browser holds permission to the original folder. Uploaded project IDs identify database records and private snapshots.
 
-The private hosted deployment runs the API and review worker on Render, stores uploaded snapshots and job evidence in Neon PostgreSQL, and serves the frontend on Vercel. A dedicated Azure worker runs hosted pytest jobs in an isolated Docker sandbox during operator-controlled windows. The verified Stockroom workflow covered the saved baseline, exact candidate, test-bound approval, browser-local patch application, snapshot synchronization and final pytest run.
+The private hosted deployment runs the API and review worker on Render, stores snapshots, Investigation history and job evidence in Neon PostgreSQL, and serves the frontend on Vercel. A dedicated Azure worker runs isolated pytest jobs during operator-controlled windows. The verified Stockroom workflow covered initial review, planning, the saved baseline, exact candidate, test-bound approval, browser-local patch application, snapshot synchronization and final pytest. The checkout regression was resolved. The two unrelated fixture failures remained unchanged.
 
 Set `PROJECT_REVIEW_SUBMISSIONS_ENABLED=false` and `PROJECT_TEST_SUBMISSIONS_ENABLED=false` on deployments without their respective workers. Disabled submissions return HTTP 503 for new jobs. Existing history remains available. Keep `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS=false` on the hosted API.
 
-Hosted Test Lab requires the private access allowlist and `PROJECT_TEST_ALLOWED_RUNNERS=["pytest"]`. Bring up the worker and confirm its heartbeat before opening submissions. To close a window, pause submissions, verify the queue is drained and cleanup is complete, then stop the worker. The operator can deallocate the Azure VM once the worker is idle.
-
-Investigation history defaults to SQLite for local development. The hosted Render deployment currently uses that filesystem-backed store, and a live probe confirmed loss across a redeploy. The PostgreSQL conversation backend can be selected after the history migration and a reviewed cutover. Snapshots and test evidence already persist independently in PostgreSQL.
+Investigation threads are scoped to the owner, project and source snapshot. An authenticated thread and its saved question and answer were verified across a Render redeployment. Local installations default to SQLite and can opt into PostgreSQL after applying the history migration. Switching stores requires a separate plan for any existing SQLite history.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   Browser -->|snapshot and decisions| API[FastAPI]
-  API --> PG[(PostgreSQL)]
-  API --> Files[Private snapshot storage]
-  API --> Context[(SQLite context and conversations)]
+  API --> PG[(PostgreSQL snapshots, conversations and jobs)]
+  API --> Files[Optional local snapshot storage]
+  API --> Context[(SQLite context and local conversations)]
   API --> Vectors[(Chroma semantic indexes)]
   Review[Review worker] --> PG
   Review --> Files
@@ -73,7 +71,8 @@ Supply configuration locally. Keep the same database and private snapshot direct
 |---|---|
 | `DATABASE_URL` | `postgresql+asyncpg://<user>:<url-encoded-password>@127.0.0.1:5433/<database>` |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | Compose database name, role, password and published port. Match the local API URL. |
-| `PROJECT_SNAPSHOT_DIRECTORY` | Absolute private path such as `C:\ForgePathData\snapshots`. Keep it outside uploaded folders. |
+| `PROJECT_SNAPSHOT_BACKEND`, `PROJECT_SNAPSHOT_DIRECTORY` | Local `filesystem` uses a private absolute path outside uploaded folders. Hosted `postgresql` stores snapshots in the application database. |
+| `PROJECT_SNAPSHOT_UPLOADS_ENABLED`, `PROJECT_SNAPSHOT_OWNER_QUOTA_BYTES`, `PROJECT_SNAPSHOT_GLOBAL_QUOTA_BYTES` | Upload pause and optional byte quotas. The hosted deployment uses 32 MiB per account and 128 MiB globally. |
 | `FORGEPATH_CONVERSATION_DB` | Optional private SQLite conversation database path |
 | `PROJECT_CONVERSATION_BACKEND` | `sqlite` by default. Select `postgresql` after applying migration `8c74f20a1d93` and reviewing existing SQLite history. |
 | `JWT_SECRET_KEY`, `PASSWORD_RESET_SECRET_KEY` | Independent server secrets of at least 32 characters each |
@@ -86,7 +85,10 @@ Supply configuration locally. Keep the same database and private snapshot direct
 | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_BATCH_SIZE` | Enable with `nvidia`, `nvidia/nemotron-3.5-embed-1b`, 2048 dimensions. Default batch size is 32. |
 | `PLATFORM_COMPLETION_QUOTA`, `PLATFORM_EMBEDDING_QUOTA` | JSON policies with positive `user_requests`, `global_requests` and `window_seconds`. Completion optionally reserves output tokens. Supply deployment-specific limits. |
 | `FORGEPATH_INVESTIGATION_REQUIRE_BYOK` | Require personal credentials for investigation completion |
+| `FORGEPATH_PRIVATE_BETA_EMAILS` | JSON list of up to four admitted account emails. Keep the hosted allowlist populated. An empty list permits ordinary local admission. |
 | `WORKSPACE_ALLOWED_ROOTS`, `WORKSPACE_ROOT_OWNERS` | Administrator-controlled legacy workspace access; individual roots need owner assignments |
+| `PROJECT_REVIEW_SUBMISSIONS_ENABLED`, `PROJECT_TEST_SUBMISSIONS_ENABLED` | Separate submission switches. Keep queue submission paused when its worker is unavailable. |
+| `PROJECT_TEST_ALLOWED_RUNNERS`, `PROJECT_TEST_PYTEST_IMAGE_ID` | Runner allowlist and optional immutable pytest runtime image ID. The hosted deployment uses `["pytest"]` and pins its runner image. |
 | `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS` | Trusted local opt-in for synchronous execution. Queued worker execution is the default. |
 
 The managed language model is `nvidia/nemotron-3-ultra-550b-a55b`. Settings also supports personal NVIDIA, OpenAI, Anthropic and Hugging Face credentials. A personal-key failure must surface to the user. The semantic index uses its configured embedding model independently; replacement indexing needs consent. See [platform quota accounting](docs/platform-ai-quota.md).
@@ -129,6 +131,15 @@ For an all-Compose deployment, first drain and stop local application processes.
 
 The test worker accepts predefined runners, serializes claims and verifies cleanup. The sandbox disables networking and applies user, capability, process, CPU and memory restrictions. The worker's Docker socket gives it considerable authority over its engine. Isolate that engine from production services before accepting untrusted workloads.
 
+## Hosted Test Lab operations
+
+Queued and direct execution are normally paused. Hosted windows use `PROJECT_TEST_ALLOWED_RUNNERS=["pytest"]`, a private allowlist, one worker slot and pinned worker and runner images. The controlled worker uses a restricted PostgreSQL role over verified TLS. Test containers receive neither the database credentials nor the Docker socket.
+
+1. With submissions paused, start the dedicated VM and its supervised `forgepath-test-worker.service`. Confirm an advancing heartbeat, the pinned images and an idle queue through the worker status, job inventory and service checks. Enable queued submissions only for the approved window. Keep direct execution disabled.
+2. To close the window, pause queued submissions and verify that the new API process reports the pause. Drain the queue and require zero queued, running, cancelling and cleanup-blocked jobs. Verify that the same Docker host has removed its workload containers. Stop the worker, verify the controller stopped, then deallocate the VM and confirm `PowerState/deallocated`. Keep the worker and job records for recovery.
+
+If a job or cleanup is interrupted, keep admission paused and recover on the same host so leases and containers can be reconciled. Review both job state and cleanup evidence before reopening.
+
 ## Verification and operations
 
 ```powershell
@@ -146,4 +157,6 @@ PostgreSQL integration tests require `FORGEPATH_M10_TEST_DATABASE_URL` targeting
 | Platform AI returns 429 or 503 | Check quota windows, configured allowances, database health and credential ownership before authorizing another request. |
 | Tests pass on a snapshot but a patch is still pending | Inspect the execution target and candidate hashes. A saved-snapshot result describes the original tree. |
 
-For private beta, restrict ingress and registration, terminate HTTPS at a trusted endpoint, configure cookie and origin policies, and monitor database health, worker heartbeat, stale leases and provider failures. Back up PostgreSQL, private snapshots, SQLite data, relevant vector collections and encryption-key recovery material together. Rehearse restoration into an isolated environment. Live mid-execution interruption and interrupted browser upload still need operational verification. See the [execution boundary audit](docs/security/execution-surface-audit.md) and [review recovery notes](docs/security/review-job-recovery.md).
+For private hosting, keep server-side admission and project ownership checks in place. Use verified HTTPS and secure refresh cookies, and monitor [API health](https://forgepath-backend.onrender.com/health), [database health](https://forgepath-backend.onrender.com/health/db), worker heartbeat, stale leases and provider failures. Before schema changes, verify a recoverable database backup or recovery point. Restore into an isolated environment first. Back up any local-only SQLite, snapshot and vector data separately, and preserve access to encryption-key recovery material. During an Investigation cutover incident, preserve the PostgreSQL tables and check role privileges and backend selection before considering a rollback.
+
+Hosted npm and Go are future additions. Chroma indexes require separate persistent storage and separate verification. Worker recovery and cancellation passed in isolation. A live interruption during execution and a forced interruption during browser snapshot upload remain unverified. The verified release is for trusted private use. See the [execution boundary audit](docs/security/execution-surface-audit.md) and [review recovery notes](docs/security/review-job-recovery.md).
