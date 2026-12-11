@@ -3,6 +3,7 @@ import time
 from unittest.mock import AsyncMock
 import pytest
 
+from app.core.config import PublicEmailBudget
 from app.services import hosted_review_service as service
 from app.services import project_review_worker as worker
 from app.services import project_review_readiness as readiness
@@ -24,6 +25,29 @@ def test_hosted_supervisor_configuration(monkeypatch, queue, direct, runners, pr
     monkeypatch.setattr(service.settings, "forgepath_allow_direct_project_tests", direct)
     monkeypatch.setattr(service.settings, "project_test_allowed_runners", frozenset(runners))
     monkeypatch.setattr(service.settings, "forgepath_private_beta_emails", ["allowed@example.test"] if private else [])
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            service._validate_settings()
+    else:
+        service._validate_settings()
+
+
+@pytest.mark.parametrize(("queue", "budget", "review_limit", "error"), [
+    (False, True, 1, None),
+    (True, True, 1, "Test Lab submissions disabled"),
+    (False, False, 1, "transactional email budget"),
+    (False, True, None, "per-account review limit"),
+])
+def test_public_hosted_configuration_keeps_reviews_protected(monkeypatch, queue, budget, review_limit, error):
+    monkeypatch.setattr(service.settings, "project_snapshot_backend", "postgresql")
+    monkeypatch.setattr(service.settings, "forgepath_public_registration_enabled", True)
+    monkeypatch.setattr(service.settings, "forgepath_private_beta_emails", [])
+    monkeypatch.setattr(service.settings, "project_review_submissions_enabled", True)
+    monkeypatch.setattr(service.settings, "project_test_submissions_enabled", queue)
+    monkeypatch.setattr(service.settings, "forgepath_allow_direct_project_tests", False)
+    monkeypatch.setattr(service.settings, "forgepath_public_email_budget",
+                        PublicEmailBudget(verification_sends=1, recovery_requests=1) if budget else None)
+    monkeypatch.setattr(service.settings, "forgepath_public_review_hourly_limit", review_limit)
     if error:
         with pytest.raises(SystemExit, match=error):
             service._validate_settings()

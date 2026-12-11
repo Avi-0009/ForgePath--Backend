@@ -1,6 +1,7 @@
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.security import hash_password, verify_password
 from app.models.user import User
 from app.repositories import user as user_repository
@@ -20,10 +21,9 @@ class InvalidCredentialsError(Exception):
 
 
 def _integrity_conflict_field(exc: IntegrityError) -> str | None:
-    constraint_name = getattr(
-        getattr(exc.orig, "diag", None),
-        "constraint_name",
-        None,
+    cause = getattr(exc.orig, "__cause__", None)
+    constraint_name = getattr(cause, "constraint_name", None) or getattr(
+        getattr(exc.orig, "diag", None), "constraint_name", None,
     )
     message = str(exc.orig).casefold()
     if constraint_name == "uq_users_email" or "users.email" in message:
@@ -37,21 +37,11 @@ async def register_user(
     db: AsyncSession,
     payload: SignupRequest,
 ) -> User:
-    existing_email = await user_repository.get_by_email(
-        db,
-        str(payload.email),
-    )
-
-    if existing_email is not None:
-        raise AccountAlreadyExistsError("email")
-
-    existing_username = await user_repository.get_by_username(
-        db,
-        payload.username,
-    )
-
-    if existing_username is not None:
-        raise AccountAlreadyExistsError("username")
+    if not settings.forgepath_public_registration_enabled:
+        if await user_repository.get_by_email(db, str(payload.email)) is not None:
+            raise AccountAlreadyExistsError("email")
+        if await user_repository.get_by_username(db, payload.username) is not None:
+            raise AccountAlreadyExistsError("username")
 
     user = User(
         full_name=payload.full_name,

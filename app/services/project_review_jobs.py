@@ -14,8 +14,12 @@ INTERRUPTED_MESSAGE = "Review interrupted. Confirm a new review to retry; additi
 REVIEW_QUEUE_LOCK = 816572419330508227
 
 
-async def lock_beta_review_queue(db: AsyncSession) -> None:
-    """Serialize beta admission and claims across PostgreSQL processes."""
+def uses_hosted_review_policy() -> bool:
+    return settings.forgepath_public_registration_enabled or bool(settings.forgepath_private_beta_emails)
+
+
+async def lock_hosted_review_queue(db: AsyncSession) -> None:
+    """Serialize hosted admission and claims across PostgreSQL processes."""
     await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": REVIEW_QUEUE_LOCK})
 
 
@@ -39,8 +43,8 @@ async def claim_next_review(
     db: AsyncSession,
 ) -> tuple[UUID, UUID, UUID, UUID, UUID] | None:
     """Claim one queued review without allowing two workers to share it."""
-    if settings.forgepath_private_beta_emails:
-        await lock_beta_review_queue(db)
+    if uses_hosted_review_policy():
+        await lock_hosted_review_queue(db)
         await expire_reviews(db, None)
         occupied = await db.scalar(select(ProjectReview.id).where(or_(
             ProjectReview.status == "running",

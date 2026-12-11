@@ -160,7 +160,7 @@ async def submit_job(project_id: UUID, payload: SubmitTestJob,
         ):
             raise HTTPException(409, "This request ID was already used with different execution settings.")
         return previous
-    if not settings.project_test_submissions_enabled:
+    if not settings.project_test_queue_available:
         raise HTTPException(503, "Test Lab execution is unavailable on this deployment.")
     if payload.runner not in settings.project_test_allowed_runners:
         raise HTTPException(422, "This test runner is unavailable on this deployment.")

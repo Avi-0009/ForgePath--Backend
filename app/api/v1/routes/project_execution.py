@@ -83,8 +83,8 @@ async def project_test_capabilities(
     response.headers["Cache-Control"] = "no-store"
     return ProjectTestCapabilities(
         queued_runners=sorted(settings.project_test_allowed_runners),
-        queue_enabled=settings.project_test_submissions_enabled,
-        direct_enabled=settings.forgepath_allow_direct_project_tests,
+        queue_enabled=settings.project_test_queue_available,
+        direct_enabled=settings.direct_project_tests_available,
     )
 
 
@@ -97,7 +97,7 @@ async def run_project_tests(
 ) -> ProjectTestResponse:
     user_id = user.id
     await _require_ready_project(db, project_id, user_id)
-    if not settings.forgepath_allow_direct_project_tests:
+    if not settings.direct_project_tests_available:
         raise HTTPException(409, "Direct execution is disabled. Queue tests in the dedicated Test Lab worker.")
     # Do not retain a database connection for the full test runtime.
     await db.rollback()

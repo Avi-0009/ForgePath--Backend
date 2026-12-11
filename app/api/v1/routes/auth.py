@@ -1,17 +1,19 @@
 from typing import Annotated
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status, Response, Cookie
+from fastapi import APIRouter, Depends, HTTPException, status, Response, Cookie, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user
 from app.core.security import create_access_token
-from app.core.private_beta import email_admitted
+from app.core.private_beta import email_admitted, requires_verified_email
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.auth import (
     LoginRequest,
     ProfileUpdateRequest,
+    SignupAccepted,
     SignupRequest,
     TokenResponse,
     UserResponse,
@@ -39,10 +41,13 @@ from app.services.email_verification import (
     verify_email_with_otp,
 )
 from app.services.auth_rate_limit import (
+    limit_email_delivery,
+    limit_email_verification_request,
     limit_login,
     limit_password_reset_request,
     limit_password_reset_verify,
     limit_signup,
+    limit_signup_email,
 )
 
 
@@ -55,14 +60,26 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
     "/signup",
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
+    responses={202: {"model": SignupAccepted}},
     dependencies=[Depends(limit_signup)],
 )
 async def signup(
     payload: SignupRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> User:
+) -> User | JSONResponse:
     if not email_admitted(str(payload.email)):
         raise HTTPException(403, "Registration is restricted to approved beta accounts.")
+    if settings.forgepath_public_registration_enabled:
+        await limit_signup_email(db, str(payload.email))
+        try:
+            await register_user(db, payload)
+        except AccountAlreadyExistsError:
+            pass
+        accepted = SignupAccepted(message=(
+            "Try signing in and verify your email from Profile. "
+            "If sign-in fails, use password recovery or try signing up with a different username."
+        ))
+        return JSONResponse(status_code=202, content=accepted.model_dump())
     try:
         return await register_user(db, payload)
     except AccountAlreadyExistsError as exc:
@@ -93,7 +110,7 @@ async def login(
 ) -> TokenResponse:
     try:
         user = await authenticate_user(db, payload)
-        if settings.forgepath_private_beta_emails and not email_admitted(user.email):
+        if not email_admitted(user.email):
             raise InvalidCredentialsError
     except InvalidCredentialsError as exc:
         raise HTTPException(
@@ -123,6 +140,7 @@ async def login(
         access_token=access_token,
         token_type="bearer",
         user=UserResponse.model_validate(user),
+        email_verification_required=requires_verified_email(),
     )
 
 @router.post(
@@ -210,9 +228,7 @@ async def refresh_access_token(
         rotated.session.user_id,
     )
 
-    if user is None or not user.is_active or (
-        settings.forgepath_private_beta_emails and not email_admitted(user.email)
-    ):
+    if user is None or not user.is_active or not email_admitted(user.email):
         await revoke_auth_session(db, rotated.refresh_token)
         raise unauthorized
 
@@ -235,6 +251,7 @@ async def refresh_access_token(
         access_token=access_token,
         token_type="bearer",
         user=user,
+        email_verification_required=requires_verified_email(),
     )
 
 
@@ -247,15 +264,16 @@ async def forgot_password(
     payload: ForgotPasswordRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict[str, str]:
+    # Charge the attempt before account lookup to keep unknown and known emails indistinguishable.
+    if settings.forgepath_public_registration_enabled:
+        await limit_email_delivery("recovery_requests")
     try:
         await request_password_reset_otp(
             db=db,
             email=str(payload.email),
         )
     except BrevoEmailError:
-        logger.exception(
-            "Brevo failed to send a password-reset email"
-        )
+        logger.warning("Brevo failed to send a password-reset email")
 
     return {
         "message": (
@@ -302,9 +320,12 @@ async def reset_password(
 async def request_email_verification(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    request: Request,
 ) -> dict[str, str]:
     """Send an OTP to the authenticated user's registered email."""
     try:
+        if settings.forgepath_public_registration_enabled:
+            await limit_email_verification_request(db, request, current_user.id)
         await request_email_verification_otp(
             db=db,
             user_id=current_user.id,
@@ -334,7 +355,7 @@ async def request_email_verification(
         ) from exc
 
     except BrevoEmailError as exc:
-        logger.exception("Failed to send an email-verification OTP")
+        logger.warning("Failed to send an email-verification OTP")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Could not send the verification email. Please try again later.",

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.email_verification_otp import EmailVerificationOTP
 from app.repositories import user as user_repository
+from app.services.auth_rate_limit import limit_email_delivery
 from app.services.brevo_email import (
     BrevoEmailError,
     send_email_verification_otp,
@@ -124,6 +125,9 @@ async def request_email_verification_otp(
                 raise EmailVerificationRateLimitedError(
                     "Please wait before requesting another verification code."
                 )
+
+        if settings.forgepath_public_registration_enabled:
+            await limit_email_delivery("verification_sends", db=db)
 
         otp = _generate_otp()
         otp_hash = _hash_otp(otp)

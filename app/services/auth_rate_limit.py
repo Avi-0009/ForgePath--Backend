@@ -9,8 +9,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
+from uuid import UUID
 
 from fastapi import HTTPException, Request
 from sqlalchemy import case, delete
@@ -36,7 +39,11 @@ class RateLimitPolicy:
 LOGIN_IP = RateLimitPolicy("login_ip", 300, 15 * 60)
 LOGIN_ACCOUNT = RateLimitPolicy("login_account", 12, 15 * 60)
 SIGNUP_IP = RateLimitPolicy("signup_ip", 60, 60 * 60)
+SIGNUP_EMAIL = RateLimitPolicy("signup_email", 5, 60 * 60)
+VERIFY_EMAIL_IP = RateLimitPolicy("verify_email_ip", 60, 60 * 60)
+VERIFY_EMAIL_ACCOUNT = RateLimitPolicy("verify_email_account", 5, 60 * 60)
 RESET_REQUEST_IP = RateLimitPolicy("reset_request_ip", 120, 60 * 60)
+PUBLIC_RESET_REQUEST_IP = RateLimitPolicy("public_reset_request_ip", 15, 60 * 60)
 RESET_REQUEST_ACCOUNT = RateLimitPolicy("reset_request_account", 5, 60 * 60)
 RESET_VERIFY_IP = RateLimitPolicy("reset_verify_ip", 300, 60 * 60)
 RESET_VERIFY_ACCOUNT = RateLimitPolicy("reset_verify_account", 10, 60 * 60)
@@ -78,6 +85,7 @@ async def consume_rate_limit(
     subject: str,
     *,
     now: datetime | None = None,
+    commit: bool = True,
 ) -> int | None:
     """Consume one allowance, returning retry seconds when already exhausted."""
 
@@ -119,7 +127,8 @@ async def consume_rate_limit(
         AuthRateLimit.attempts,
     )
     row = (await db.execute(statement)).one()
-    await db.commit()
+    if commit:
+        await db.commit()
 
     started = _as_utc(row.window_started_at)
     elapsed = max(timedelta(0), current_time - started)
@@ -128,21 +137,30 @@ async def consume_rate_limit(
     return max(1, int((window - elapsed).total_seconds()) + 1)
 
 
-async def _enforce(items: tuple[tuple[RateLimitPolicy, str], ...]) -> None:
+async def _enforce(
+    items: tuple[tuple[RateLimitPolicy, str], ...],
+    *,
+    now: datetime | None = None,
+    max_retry_after: int | None = None,
+    db: AsyncSession | None = None,
+    commit: bool = True,
+) -> None:
     global _last_prune_monotonic
     try:
-        async with SessionLocal() as db:
+        async with (SessionLocal() if db is None else nullcontext(db)) as session:
             monotonic_now = time.monotonic()
-            if monotonic_now - _last_prune_monotonic >= PRUNE_INTERVAL_SECONDS:
-                await db.execute(delete(AuthRateLimit).where(
+            if db is None and monotonic_now - _last_prune_monotonic >= PRUNE_INTERVAL_SECONDS:
+                await session.execute(delete(AuthRateLimit).where(
                     AuthRateLimit.window_started_at
                     < datetime.now(timezone.utc) - timedelta(seconds=RETAIN_COUNTERS_SECONDS)
                 ))
-                await db.commit()
+                await session.commit()
                 _last_prune_monotonic = monotonic_now
             for policy, subject in items:
-                retry_after = await consume_rate_limit(db, policy, subject)
+                retry_after = await consume_rate_limit(session, policy, subject, now=now, commit=commit)
                 if retry_after is not None:
+                    if max_retry_after is not None:
+                        retry_after = min(retry_after, max_retry_after)
                     raise HTTPException(
                         status_code=429,
                         detail="Too many authentication requests. Try again later.",
@@ -168,9 +186,44 @@ async def limit_signup(request: Request) -> None:
     await _enforce(((SIGNUP_IP, _client_subject(request)),))
 
 
-async def limit_password_reset_request(request: Request) -> None:
+async def limit_signup_email(db: AsyncSession, email: str) -> None:
+    await _enforce(((SIGNUP_EMAIL, email),), db=db)
+
+
+async def limit_email_verification_request(db: AsyncSession, request: Request, user_id: UUID) -> None:
     await _enforce((
-        (RESET_REQUEST_IP, _client_subject(request)),
+        (VERIFY_EMAIL_IP, _client_subject(request)),
+        (VERIFY_EMAIL_ACCOUNT, str(user_id)),
+    ), db=db)
+
+
+async def limit_email_delivery(
+    purpose: Literal["verification_sends", "recovery_requests"],
+    *,
+    db: AsyncSession | None = None,
+) -> None:
+    budget = settings.forgepath_public_email_budget
+    if budget is None:
+        raise HTTPException(503, "Email request protection is temporarily unavailable.")
+
+    # The two partitions bound total delivery and reserve capacity for account recovery.
+    # UTC dates keep all processes on the same daily boundary.
+    now = datetime.now(timezone.utc)
+    next_day = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    policy = RateLimitPolicy(f"public_email_{purpose}", getattr(budget, purpose), 86400)
+    await _enforce(
+        ((policy, now.date().isoformat()),),
+        now=now,
+        max_retry_after=max(1, int((next_day - now).total_seconds()) + 1),
+        db=db,
+        commit=db is None,
+    )
+
+
+async def limit_password_reset_request(request: Request) -> None:
+    peer_policy = PUBLIC_RESET_REQUEST_IP if settings.forgepath_public_registration_enabled else RESET_REQUEST_IP
+    await _enforce((
+        (peer_policy, _client_subject(request)),
         (RESET_REQUEST_ACCOUNT, await _body_subject(request, "email")),
     ))
 

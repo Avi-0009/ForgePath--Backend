@@ -73,8 +73,8 @@ def test_existing_bearer_session_is_gated_and_verified_user_can_continue(monkeyp
     monkeypatch.setattr(dependencies.user_repository, "get_by_id", AsyncMock(return_value=user))
     monkeypatch.setattr(dependencies, "get_session_by_id", AsyncMock(return_value=session))
     credentials = SimpleNamespace(credentials="fixture")
-    account = SimpleNamespace(url=SimpleNamespace(path="/api/v1/auth/me"))
-    engineering = SimpleNamespace(url=SimpleNamespace(path="/api/v1/projects"))
+    account = SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/v1/auth/me"))
+    engineering = SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/v1/projects"))
     with pytest.raises(HTTPException) as denied:
         asyncio.run(dependencies.get_current_user(account, credentials, None))
     assert denied.value.status_code == 401

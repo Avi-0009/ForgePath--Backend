@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from sqlalchemy.dialects import postgresql
+from app.core.config import settings
 from app.services import project_review_agent as worker
 from app.services.project_review_jobs import expire_reviews, write_owned_review
 from app.api.v1.routes import project_reviews as routes
@@ -105,11 +106,13 @@ def test_duplicate_or_expired_worker_never_reads_sources_or_calls_ai(monkeypatch
     completion.assert_not_awaited()
 
 
-def test_private_beta_worker_does_not_fall_back_to_platform(monkeypatch):
+@pytest.mark.parametrize("public_registration", [False, True])
+def test_hosted_worker_does_not_fall_back_to_platform(monkeypatch, public_registration):
     writes = AsyncMock(return_value=True)
     completion = setup_worker(monkeypatch, writes)
-    monkeypatch.setattr(worker.settings, "forgepath_private_beta_emails", ["beta-reviewer@example.com"])
-    monkeypatch.setattr(worker, "_beta_reviewer_admitted", AsyncMock(return_value=True))
+    monkeypatch.setattr(settings, "forgepath_public_registration_enabled", public_registration)
+    monkeypatch.setattr(settings, "forgepath_private_beta_emails", [] if public_registration else ["beta-reviewer@example.com"])
+    monkeypatch.setattr(worker, "_hosted_reviewer_admitted", AsyncMock(return_value=True))
     run_worker()
     completion.assert_not_awaited()
     assert writes.await_args_list[-1].kwargs["status"] == "failed"

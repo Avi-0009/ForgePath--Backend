@@ -16,13 +16,12 @@ from uuid import UUID
 
 from app.core.ai_provider import generate_completion
 from app.core.ai_usage_context import ai_usage_context
-from app.core.config import settings
 from app.core.private_beta import email_admitted
 from app.core.user_ai_context import user_ai_choice
 from app.models.user import User
 
 from app.db.session import SessionLocal
-from app.services.project_review_jobs import write_owned_review, CALL_TIMEOUT_SECONDS, INTERRUPTED_MESSAGE
+from app.services.project_review_jobs import write_owned_review, uses_hosted_review_policy, CALL_TIMEOUT_SECONDS, INTERRUPTED_MESSAGE
 
 from app.services.project_snapshots import read_snapshot_manifest, read_snapshot_sources
 from app.services.project_review_findings import parse_review_response
@@ -155,7 +154,7 @@ async def _interrupt_stale_review(review_id: UUID, lease_token: UUID) -> None:
     )
 
 
-async def _beta_reviewer_admitted(user_id: UUID) -> bool:
+async def _hosted_reviewer_admitted(user_id: UUID) -> bool:
     async with SessionLocal() as db:
         user = await db.get(User, user_id)
         return bool(user and user.is_active and user.is_email_verified and email_admitted(user.email))
@@ -177,9 +176,9 @@ async def run_initial_review(
         if not await _snapshot_is_current(user_id, project_id, snapshot_id):
             await _interrupt_stale_review(review_id, lease_token)
             return
-        private_beta = bool(settings.forgepath_private_beta_emails)
-        if private_beta and not await _beta_reviewer_admitted(user_id):
-            await _update_review(review_id, lease_token, status="failed", error_message="Private beta review access is unavailable.")
+        hosted = uses_hosted_review_policy()
+        if hosted and not await _hosted_reviewer_admitted(user_id):
+            await _update_review(review_id, lease_token, status="failed", error_message="Hosted review access is unavailable.")
             return
         async with SessionLocal() as db:
             choice = await load_user_ai_choice(
@@ -187,8 +186,8 @@ async def run_initial_review(
                 user_id,
             )
 
-        if private_beta and (choice is None or choice.provider != "openai"):
-            await _update_review(review_id, lease_token, status="failed", error_message="A personal OpenAI provider is required for beta reviews.")
+        if hosted and (choice is None or choice.provider != "openai"):
+            await _update_review(review_id, lease_token, status="failed", error_message="A personal OpenAI provider is required for hosted reviews.")
             return
 
         sources = await asyncio.to_thread(
@@ -240,7 +239,7 @@ async def run_initial_review(
                 if not await _snapshot_is_current(user_id, project_id, snapshot_id):
                     await _interrupt_stale_review(review_id, lease_token)
                     return
-                if private_beta and not await _beta_reviewer_admitted(user_id):
+                if hosted and not await _hosted_reviewer_admitted(user_id):
                     await _update_review(review_id, lease_token, status="interrupted", error_message="Private beta review access ended.")
                     return
                 await _update_review(review_id, lease_token, ai_calls=index)

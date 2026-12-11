@@ -385,7 +385,179 @@ async def test_auth_rate_limit_is_shared_across_postgres_sessions(migrated_datab
 
 
 @pytest.mark.anyio
-async def test_beta_review_admission_and_worker_claim_are_global(migrated_database, monkeypatch):
+async def test_public_signup_requires_email_verification_and_preserves_ownership(migrated_database, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from sqlalchemy import update
+    from app.core.config import PublicEmailBudget, settings
+    from app.db.session import get_db
+    from app.main import app
+    from app.models.project import Project
+    from app.services import auth_rate_limit, email_verification, password_reset
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    existing, outsider = _user_values(prefix="admitted"), _user_values(prefix="public")
+    existing_project = uuid4()
+    monkeypatch.setattr(settings, "forgepath_private_beta_emails", [existing["email"]])
+    monkeypatch.setattr(settings, "forgepath_public_registration_enabled", True)
+    monkeypatch.setattr(settings, "forgepath_public_email_budget",
+                        PublicEmailBudget(verification_sends=20, recovery_requests=20))
+    # Even an accidental opt-in cannot reopen either form of execution in public mode.
+    monkeypatch.setattr(settings, "project_test_submissions_enabled", True)
+    monkeypatch.setattr(settings, "forgepath_allow_direct_project_tests", True)
+    monkeypatch.setattr(auth_rate_limit, "SessionLocal", sessions)
+    send_verify, send_reset = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(email_verification, "send_email_verification_otp", send_verify)
+    monkeypatch.setattr(password_reset, "send_password_reset_otp", send_reset)
+
+    async def database():
+        async with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, database)
+    origin = "https://testserver"
+    auth = "/api/v1/auth"
+    projects = "/api/v1/projects"
+    transport = httpx.ASGITransport(app=app, client=("198.51.100.25", 1234))
+    payload = dict(full_name="Public User", username=outsider["username"],
+                   email=outsider["email"], password="Strong-local-fixture-password")
+    try:
+        async with engine.begin() as db:
+            await _insert_user(db, existing)
+        async with sessions.begin() as db:
+            await db.execute(update(User).where(User.id == existing["id"]).values(is_email_verified=True))
+            db.add(Project(id=existing_project, user_id=existing["id"], name="Existing project", status="ready"))
+
+        async with httpx.AsyncClient(transport=transport, base_url=origin) as client:
+            accepted = await client.post(f"{auth}/signup", json=payload)
+            assert accepted.status_code == 202
+            assert list(accepted.json()) == ["message"]
+            for duplicate in [dict(payload, email=payload["email"].upper()),
+                              dict(payload, email=f"{uuid4().hex}@example.com"),
+                              dict(payload, username=f"other_{uuid4().hex[:10]}")]:
+                response = await client.post(f"{auth}/signup", json=duplicate)
+                assert (response.status_code, response.json()) == (202, accepted.json())
+            send_verify.assert_not_awaited()
+            credentials = dict(identifier=payload["email"], password=payload["password"])
+            login = await client.post(f"{auth}/login", json=credentials)
+            assert login.status_code == 200
+            owner = login.json()["user"]
+            assert not owner["is_email_verified"] and login.json()["email_verification_required"]
+            old_token = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            assert (await client.get(f"{auth}/me", headers=old_token)).status_code == 200
+            assert (await client.patch(f"{auth}/me", json={"full_name": "Changed"}, headers=old_token)).status_code == 403
+            assert (await client.post(projects, json={"name": "Pending"}, headers=old_token)).status_code == 403
+
+            reset = await client.post(f"{auth}/forgot-password", json={"email": owner["email"]})
+            assert reset.status_code == 202
+            send_reset.assert_awaited_once()
+            credentials["password"] = "Different-local-fixture-password"
+            recovered = await client.post(f"{auth}/reset-password", json={
+                "email": owner["email"], "otp": send_reset.await_args.kwargs["otp"],
+                "new_password": credentials["password"],
+            })
+            assert recovered.status_code == 200
+            assert (await client.get(f"{auth}/me", headers=old_token)).status_code == 401
+            assert (await client.post(f"{auth}/refresh")).status_code == 401
+            assert (await client.post(f"{auth}/login", json=credentials)).status_code == 200
+
+            refreshed = await client.post(f"{auth}/refresh")
+            assert refreshed.status_code == 200
+            assert refreshed.json()["email_verification_required"]
+            assert not refreshed.json()["user"]["is_email_verified"]
+            headers = {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
+            assert (await client.get(projects, headers=headers)).status_code == 403
+            requested = await client.post(f"{auth}/email-verification/request", headers=headers)
+            assert requested.status_code == 200
+            send_verify.assert_awaited_once()
+            assert send_verify.await_args.kwargs["recipient_email"] == owner["email"]
+            otp = send_verify.await_args.kwargs["otp"]
+            wrong = "000000" if otp != "000000" else "000001"
+            assert (await client.post(f"{auth}/email-verification/verify", json={"otp": wrong}, headers=headers)).status_code == 400
+            verified = await client.post(f"{auth}/email-verification/verify", json={"otp": otp}, headers=headers)
+            assert verified.status_code == 200
+            assert verified.json()["id"] == owner["id"] and verified.json()["is_email_verified"]
+
+            own_project = await client.post(projects, json={"name": "New account's project"}, headers=headers)
+            assert own_project.status_code == 201
+            own_id = own_project.json()["id"]
+            listing = await client.get(projects, headers=headers)
+            assert [item["id"] for item in listing.json()["items"]] == [own_id]
+            assert (await client.get(f"{projects}/{existing_project}", headers=headers)).status_code == 404
+            assert (await client.get(f"{projects}/{existing_project}/snapshot", headers=headers)).status_code == 404
+
+            async with sessions.begin() as db:
+                await db.execute(update(Project).where(Project.id == own_id).values(status="ready"))
+            tests = f"{projects}/{own_id}/tests"
+            caps = await client.get(f"{tests}/capabilities", headers=headers)
+            assert caps.status_code == 200
+            assert not caps.json()["queue_enabled"] and not caps.json()["direct_enabled"]
+            execution = dict(expected_snapshot_id=str(uuid4()), runner="pytest", approval="run")
+            assert (await client.post(f"{tests}/jobs", json=dict(execution, request_id=str(uuid4())), headers=headers)).status_code == 503
+            assert (await client.post(f"{tests}/run", json=execution, headers=headers)).status_code == 409
+
+            # The canonical email limit remains effective with spoofed forwarding headers.
+            for index in range(2):
+                response = await client.post(f"{auth}/signup", json=payload,
+                                             headers={"X-Forwarded-For": f"203.0.113.{index}"})
+                assert response.status_code == 202
+            limited = await client.post(f"{auth}/signup", json=dict(payload, email=payload["email"].upper()),
+                                        headers={"X-Forwarded-For": "203.0.113.10"})
+            assert limited.status_code == 429 and "Retry-After" in limited.headers
+
+            # The retained allowlist is also the rollback boundary for existing sessions.
+            monkeypatch.setattr(settings, "forgepath_public_registration_enabled", False)
+            assert (await client.get(projects, headers=headers)).status_code == 401
+    finally:
+        async with engine.begin() as db:
+            await db.execute(User.__table__.delete().where(User.email.in_([existing["email"], outsider["email"]])))
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_public_email_budget_is_shared_and_reserves_recovery(migrated_database, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from app.core.config import PublicEmailBudget
+    from app.models.auth_rate_limit import AuthRateLimit
+    from app.services import auth_rate_limit as limiter
+
+    engine = create_async_engine(migrated_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(limiter, "SessionLocal", sessions)
+    monkeypatch.setattr(limiter.settings, "forgepath_public_email_budget",
+                        PublicEmailBudget(verification_sends=1, recovery_requests=1))
+    scopes = ("public_email_verification_sends", "public_email_recovery_requests")
+    try:
+        async with sessions.begin() as db:
+            await db.execute(AuthRateLimit.__table__.delete().where(AuthRateLimit.scope.in_(scopes)))
+        results = await asyncio.gather(
+            limiter.limit_email_delivery("verification_sends"),
+            limiter.limit_email_delivery("verification_sends"),
+            return_exceptions=True,
+        )
+        assert results.count(None) == 1
+        denied = next(item for item in results if isinstance(item, HTTPException))
+        assert denied.status_code == 429 and 0 < int(denied.headers["Retry-After"]) <= 86400
+        await limiter.limit_email_delivery("recovery_requests")
+        with pytest.raises(HTTPException) as exhausted:
+            await limiter.limit_email_delivery("recovery_requests")
+        assert exhausted.value.status_code == 429
+        monkeypatch.setattr(limiter.settings, "forgepath_public_email_budget", None)
+        with pytest.raises(HTTPException) as unconfigured:
+            await limiter.limit_email_delivery("verification_sends")
+        assert unconfigured.value.status_code == 503
+    finally:
+        async with sessions.begin() as db:
+            await db.execute(AuthRateLimit.__table__.delete().where(AuthRateLimit.scope.in_(scopes)))
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("public_registration", [False, True])
+async def test_beta_review_admission_and_worker_claim_are_global(migrated_database, monkeypatch, public_registration):
     import asyncio
     from types import SimpleNamespace
     from fastapi import HTTPException
@@ -401,7 +573,9 @@ async def test_beta_review_admission_and_worker_claim_are_global(migrated_databa
     accounts = [_user_values(prefix="beta"), _user_values(prefix="beta")]
     projects = [uuid4(), uuid4()]
     snapshots = dict(zip(projects, (uuid4(), uuid4()), strict=True))
-    monkeypatch.setattr(routes.settings, "forgepath_private_beta_emails", [a["email"] for a in accounts])
+    monkeypatch.setattr(routes.settings, "forgepath_private_beta_emails", [] if public_registration else [a["email"] for a in accounts])
+    monkeypatch.setattr(routes.settings, "forgepath_public_registration_enabled", public_registration)
+    monkeypatch.setattr(routes.settings, "forgepath_public_review_hourly_limit", 1)
     monkeypatch.setattr(routes, "hosted_worker_ready", lambda: True)
     monkeypatch.setattr(routes, "read_snapshot_manifest", lambda _owner, project: SimpleNamespace(snapshot_id=snapshots[project]))
 
@@ -427,6 +601,7 @@ async def test_beta_review_admission_and_worker_claim_are_global(migrated_databa
         assert sum(isinstance(v, HTTPException) and v.status_code == 409 for v in outcomes) == 1
         accepted = next(v for v in outcomes if isinstance(v, dict))
         ready_index = next(i for i, v in enumerate(outcomes) if v is accepted)
+        assert (await submit(ready_index))["id"] == accepted["id"]
         # Exercise the worker guard with another legacy queued row, as can
         # happen before a private beta deployment drains older queue entries.
         other = 1 - ready_index
@@ -450,6 +625,13 @@ async def test_beta_review_admission_and_worker_claim_are_global(migrated_databa
             interrupted = await db.scalar(select(ProjectReview).where(ProjectReview.id == first[0]))
             assert interrupted.status == "interrupted" and interrupted.ai_calls == 1
             assert not await write_owned_review(db, first[0], first[4], status="completed")
+        if public_registration:
+            async with sessions.begin() as db:
+                await db.execute(update(ProjectReview).where(ProjectReview.id == second[0]).values(status="completed"))
+            snapshots[projects[ready_index]] = uuid4()
+            with pytest.raises(HTTPException) as throttled:
+                await submit(ready_index)
+            assert throttled.value.status_code == 429 and "Retry-After" in throttled.value.headers
     finally:
         async with engine.begin() as db:
             await db.execute(User.__table__.delete().where(User.id.in_([a["id"] for a in accounts])))

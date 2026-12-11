@@ -17,6 +17,12 @@ class CompletionQuota(RequestQuota):
     global_output_tokens: PositiveInt | None = None
 
 
+class PublicEmailBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    verification_sends: PositiveInt
+    recovery_requests: PositiveInt
+
+
 class TestBoundPatchPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
     proposed_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -157,7 +163,18 @@ class Settings(BaseSettings):
     project_test_pytest_image_id: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
     project_test_bound_patch_tasks: dict[UUID, TestBoundPatchPolicy] = Field(default_factory=dict, max_length=50)
     forgepath_private_beta_emails: list[EmailStr] = Field(default_factory=list, max_length=4)
+    forgepath_public_registration_enabled: bool = False
+    forgepath_public_email_budget: PublicEmailBudget | None = None
+    forgepath_public_review_hourly_limit: PositiveInt | None = None
     project_review_heartbeat_path: str | None = None
+
+    @property
+    def project_test_queue_available(self) -> bool:
+        return self.project_test_submissions_enabled and not self.forgepath_public_registration_enabled
+
+    @property
+    def direct_project_tests_available(self) -> bool:
+        return self.forgepath_allow_direct_project_tests and not self.forgepath_public_registration_enabled
 
     @field_validator("forgepath_private_beta_emails")
     @classmethod

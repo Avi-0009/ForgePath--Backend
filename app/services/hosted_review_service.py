@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.core.config import settings
+from app.services.project_review_jobs import uses_hosted_review_policy
 
 
 logger = logging.getLogger(__name__)
@@ -77,8 +78,15 @@ def _validate_settings():
         raise SystemExit("Hosted review supervision requires PostgreSQL snapshot storage.")
     if settings.forgepath_allow_direct_project_tests:
         raise SystemExit("Hosted review supervision requires direct project test execution disabled.")
-    if settings.project_review_submissions_enabled and not settings.forgepath_private_beta_emails:
-        raise SystemExit("Hosted review submissions require an explicit private beta allowlist.")
+    if settings.forgepath_public_registration_enabled:
+        if settings.project_test_submissions_enabled:
+            raise SystemExit("Public registration requires hosted Test Lab submissions disabled.")
+        if settings.forgepath_public_email_budget is None:
+            raise SystemExit("Public registration requires a transactional email budget.")
+        if settings.project_review_submissions_enabled and settings.forgepath_public_review_hourly_limit is None:
+            raise SystemExit("Public registration requires a per-account review limit for hosted reviews.")
+    if settings.project_review_submissions_enabled and not uses_hosted_review_policy():
+        raise SystemExit("Hosted review submissions require an explicit private beta allowlist or public registration.")
     if settings.project_test_submissions_enabled:
         if not settings.forgepath_private_beta_emails:
             raise SystemExit("Hosted Test Lab submissions require an explicit private beta allowlist.")

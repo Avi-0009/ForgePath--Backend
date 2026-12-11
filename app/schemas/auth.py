@@ -108,6 +108,11 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     user: UserResponse
+    email_verification_required: bool = False
+
+
+class SignupAccepted(BaseModel):
+    message: str
 
 
 class ForgotPasswordRequest(BaseModel):
