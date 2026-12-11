@@ -76,6 +76,16 @@ async def latest_matching_attempt(db: AsyncSession, owner: UUID, project_id: UUI
     return (await db.scalars(matching_attempt_query(owner, project_id, snapshot_id, identity))).one_or_none()
 
 
+async def prior_saved_snapshot_attempt(db: AsyncSession, candidate: ProjectTestJob) -> ProjectTestJob | None:
+    job = ProjectTestJob
+    return (await db.scalars(select(job).where(
+        job.user_id == candidate.user_id, job.project_id == candidate.project_id,
+        job.execution_target == "saved_snapshot", job.snapshot_id == candidate.snapshot_id,
+        job.snapshot_sha256 == candidate.snapshot_sha256, job.runner == candidate.runner,
+        job.timeout_seconds == candidate.timeout_seconds, job.created_at < candidate.created_at,
+    ).order_by(job.created_at.desc(), job.id.desc()).limit(1))).one_or_none()
+
+
 def build_evidence(project_id: UUID, snapshot_id: UUID, identity: CandidateIdentity,
                    job: ProjectTestJob | None) -> PatchEvidence:
     return PatchEvidence(project_id=project_id, snapshot_id=snapshot_id, candidate=identity,

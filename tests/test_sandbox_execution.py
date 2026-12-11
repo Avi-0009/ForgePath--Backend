@@ -666,7 +666,8 @@ def test_docker_environment_excludes_backend_secrets(monkeypatch):
     assert "DOCKER_HOST" not in environment
 
 
-def test_worker_streams_only_verified_sources_without_mount(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image_id", [None, "sha256:" + "a" * 64])
+def test_worker_streams_only_verified_sources_without_mount(tmp_path, monkeypatch, image_id):
     """The worker must not expose its shared private volume to test containers."""
     import io
     import tarfile
@@ -700,6 +701,7 @@ def test_worker_streams_only_verified_sources_without_mount(tmp_path, monkeypatc
 
     monkeypatch.setattr(sandbox.subprocess, "Popen", popen)
     monkeypatch.setattr(sandbox, "_verify_container_cleanup", lambda _: None)
+    monkeypatch.setattr(sandbox.settings, "project_test_pytest_image_id", image_id)
     result = sandbox._run_prepared_snapshot(
         snapshot=snapshot, runner="pytest", timeout_seconds=30,
         streamed=True, container_name="forgepath-job-test",
@@ -707,6 +709,7 @@ def test_worker_streams_only_verified_sources_without_mount(tmp_path, monkeypatc
     assert result.exit_code == 0
     assert "--mount" not in commands[0]
     assert "--network" in commands[0] and "none" in commands[0]
+    assert commands[0][commands[0].index("/bin/sh") - 1] == (image_id or sandbox.DOCKER_IMAGE)
     assert "tar -xf - -C /work" in commands[0][-1]
     with tarfile.open(fileobj=io.BytesIO(processes[0].stdin.getvalue())) as tar:
         assert tar.getnames() == ["test_ok.py"]

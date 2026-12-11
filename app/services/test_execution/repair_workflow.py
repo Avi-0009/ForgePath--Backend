@@ -14,21 +14,23 @@ from sqlalchemy import select
 
 from app.core.ai_provider import AIProviderError, generate_completion
 from app.core.ai_usage_context import ai_usage_context
+from app.core.config import settings
 from app.services.test_execution.paid_request_guard import paid_test_ai_request
 from app.models.project import Project
 from app.models.project_review_task import ProjectReviewTask
 from app.models.project_test_job import ProjectTestJob
 from app.services.code_patch import CodePatchError, _build_patch_response, _PatchProposal
 from app.services.platform_quota import PlatformQuotaError
-from app.services.project_snapshots import read_snapshot_sources, SnapshotValidationError, SnapshotConfigurationError
+from app.services.project_snapshots import read_snapshot_manifest, read_snapshot_sources, SnapshotValidationError, SnapshotConfigurationError
 from app.services.test_execution.candidate import CandidateIdentity, CandidateChanged, ResolvedCandidate, resolve_candidate, overlay_candidate
-from app.services.test_execution.evidence import evidence_state, latest_matching_attempt
+from app.services.test_execution.evidence import evidence_state, latest_matching_attempt, prior_saved_snapshot_attempt
 from app.services.test_execution.result_analysis import summarize_job
 from app.services.test_execution.failure_investigation import InvestigationSelection, InvestigationPreview, InvestigationResult
 from app.services.test_execution.investigation_loader import load_investigation
 from app.services.test_execution.repair_contract import (
     ApprovalCheck, RepairRequest, SavedInvestigation, RepairUnavailable, MAX_INVESTIGATIONS, MAX_REVISIONS,
     REPAIR_INSTRUCTIONS, repair_prompt, source_pair, stamp, validate_saved, validate_proposal, evaluate_repair,
+    evaluate_saved_snapshot_patch,
 )
 
 
@@ -40,8 +42,9 @@ def workflow(task):
     value = getattr(task, "repair_workflow", None)
     if value is None:
         return {"investigations": [], "revisions": []}
-    if (not isinstance(value, dict) or set(value) != {"investigations", "revisions"}
-            or not isinstance(value["investigations"], list) or not isinstance(value["revisions"], list)):
+    if (not isinstance(value, dict) or set(value) - {"investigations", "revisions", "candidate_approval"}
+            or not isinstance(value.get("investigations"), list) or not isinstance(value.get("revisions"), list)
+            or ("candidate_approval" in value and not isinstance(value["candidate_approval"], dict))):
         raise conflict("Stored repair workflow is invalid.")
     return value
 
@@ -50,6 +53,8 @@ def active_revision(task):
     revisions = workflow(task)["revisions"]
     if not revisions:
         return None
+    if task.id in settings.project_test_bound_patch_tasks:
+        raise conflict("This checkpoint requires the pinned original proposal, not a repair revision.")
     record = revisions[-1]
     if not isinstance(task.patch, dict) or record.get("proposed_sha256") != task.patch.get("proposed_sha256"):
         raise conflict("Current patch does not match its saved repair revision.")
@@ -137,6 +142,8 @@ async def repair_inputs(db, owner, project_id, job_id, payload: RepairRequest):
     task = await owned_task(db, owner, project_id, job.candidate_task_id, lock=True)
     if task.patch_status != "ready":
         raise conflict("Only a ready, unapproved proposal can be revised.")
+    if task.id in settings.project_test_bound_patch_tasks:
+        raise conflict("This checkpoint requires testing the existing proposal without revising it.")
     active_revision(task)
     if len(workflow(task)["revisions"]) >= MAX_REVISIONS:
         raise conflict("Repair revision limit reached. Existing history was preserved.")
@@ -255,18 +262,78 @@ async def repair_approval_check(db, owner, project_id, task) -> ApprovalCheck:
     return evaluate_repair(parent, latest, saved.context.failure_name)
 
 
+def required_candidate_failure(task, state):
+    configured = settings.project_test_bound_patch_tasks.get(task.id)
+    if configured is not None:
+        if not isinstance(task.patch, dict) or task.patch.get("proposed_sha256") != configured.proposed_sha256:
+            raise conflict("The proposal does not match the pinned test-bound patch.")
+        return configured.failure_name
+    approval = state.get("candidate_approval")
+    if approval is None:
+        return None
+    failure = approval.get("failure_name")
+    if not isinstance(failure, str) or not failure:
+        raise conflict("Stored candidate approval is invalid.")
+    return failure
+
+
+async def candidate_approval_check(db, owner, project_id, task, failure_name) -> ApprovalCheck:
+    if task.patch_status not in ("ready", "approved") or not isinstance(task.patch, dict):
+        return ApprovalCheck(reason="The proposal is no longer eligible for approval.")
+    try:
+        manifest = await asyncio.to_thread(read_snapshot_manifest, owner, project_id, read_only=True)
+        if manifest is None or manifest.snapshot_id != task.snapshot_id:
+            raise CandidateChanged
+        identity = CandidateIdentity(task_id=task.id, relative_path=task.path, snapshot_sha256=manifest.sha256,
+            original_sha256=task.patch.get("original_sha256"), proposed_sha256=task.patch.get("proposed_sha256"))
+        await resolve_candidate(db, owner, project_id, task.snapshot_id, identity)
+    except (CandidateChanged, SnapshotConfigurationError, SnapshotValidationError, ValueError):
+        return ApprovalCheck(reason="The proposal or snapshot is no longer current.")
+    latest = await latest_matching_attempt(db, owner, project_id, task.snapshot_id, identity)
+    if latest is None:
+        return ApprovalCheck(reason="A completed test of the exact proposal is required.")
+    if task.patched_at is None or _utc(latest.created_at) <= _utc(task.patched_at):
+        return ApprovalCheck(reason="The matching test predates the saved proposal.", job_id=latest.id)
+    baseline = await prior_saved_snapshot_attempt(db, latest)
+    return evaluate_saved_snapshot_patch(baseline, latest, failure_name)
+
+
+def _utc(value):
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _require_test_decision(check, job_id, acknowledge_remaining):
+    if not check.eligible or job_id is None or check.job_id != job_id:
+        raise conflict("Open the latest exact test in Test Lab and approve using its qualifying evidence. " + check.reason)
+    if check.remaining_failures and not acknowledge_remaining:
+        raise conflict("Explicitly acknowledge the remaining reported failures before approving this targeted patch.")
+
+
 async def bind_repair_approval(db, owner, project_id, task, job_id, acknowledge_remaining: bool):
     record = active_revision(task)
-    if record is None:
-        if job_id is not None or acknowledge_remaining:
-            raise conflict("Repair approval evidence does not apply to this legacy proposal.")
-        return
-    check = await repair_approval_check(db, owner, project_id, task)
-    if not check.eligible or job_id is None or check.job_id != job_id:
-        raise conflict("Open the latest exact repair test in Test Lab and approve using its qualifying evidence. " + check.reason)
-    if check.remaining_failures and not acknowledge_remaining:
-        raise conflict("Explicitly acknowledge the remaining reported failures before approving this targeted repair.")
     state = workflow(task)
+    if record is None:
+        failure = required_candidate_failure(task, state)
+        if failure is None:
+            if job_id is not None or acknowledge_remaining:
+                raise conflict("Test approval evidence does not apply to this proposal.")
+            return
+        check = await candidate_approval_check(db, owner, project_id, task, failure)
+        _require_test_decision(check, job_id, acknowledge_remaining)
+        evidence = check.model_dump(mode="json")
+        previous = state.get("candidate_approval")
+        if previous and previous.get("failure_name") == failure and previous.get("evidence") == evidence:
+            return False
+        history = previous.get("history", []) if previous else []
+        if previous:
+            if not isinstance(history, list) or len(history) >= 16:
+                raise conflict("Candidate approval history limit reached; existing decisions were preserved.")
+            history = [*history, {key: value for key, value in previous.items() if key != "history"}]
+        task.repair_workflow = {**state, "candidate_approval": {"failure_name": failure, "evidence": evidence,
+            "approved_at": stamp(), "acknowledged_remaining_failures": acknowledge_remaining, "history": history}}
+        return True
+    check = await repair_approval_check(db, owner, project_id, task)
+    _require_test_decision(check, job_id, acknowledge_remaining)
     previous = record.get("approval")
     if previous and previous.get("evidence") == check.model_dump(mode="json"):
         return False
@@ -284,12 +351,20 @@ async def bind_repair_approval(db, owner, project_id, task, job_id, acknowledge_
 async def require_repair_export(db, owner, project_id, task):
     record = active_revision(task)
     if record is None:
-        return
-    check = await repair_approval_check(db, owner, project_id, task)
-    approval = record.get("approval")
+        state = workflow(task)
+        failure = required_candidate_failure(task, state)
+        if failure is None:
+            return
+        approval = state.get("candidate_approval")
+        if approval is None or approval.get("failure_name") != failure:
+            raise conflict("The proposal has no current matching approved test evidence.")
+        check = await candidate_approval_check(db, owner, project_id, task, failure)
+    else:
+        check = await repair_approval_check(db, owner, project_id, task)
+        approval = record.get("approval")
     if (not check.eligible or not isinstance(approval, dict) or approval.get("evidence") != check.model_dump(mode="json")
             or (check.remaining_failures and approval.get("acknowledged_remaining_failures") is not True)):
-        raise conflict("The repair has no current matching approved test evidence. Do not apply or export it.")
+        raise conflict("The patch has no current matching approved test evidence. Do not apply or export it.")
 
 
 async def get_repair_state(db, owner, project_id, job_id):
@@ -309,7 +384,8 @@ async def get_repair_state(db, owner, project_id, job_id):
         and task.patch.get("proposed_sha256") == job.candidate_proposed_sha256)
     can_generate = False
     reason = "Run and investigate the latest failed current proposed patch."
-    if current and saved and project.status == "ready" and task.patch_status == "ready":
+    if (current and saved and project.status == "ready" and task.patch_status == "ready"
+            and task.id not in settings.project_test_bound_patch_tasks):
         try:
             parsed = SavedInvestigation.model_validate(saved)
             source_pair(parsed)
@@ -322,14 +398,24 @@ async def get_repair_state(db, owner, project_id, job_id):
                 reason = "Saved investigation is eligible for a separate authorized AI repair request."
         except (HTTPException, ValueError) as exc:
             reason = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-    check = await repair_approval_check(db, owner, project_id, task) if current and record else None
+    check, approval = None, None
+    if current:
+        if record:
+            check = await repair_approval_check(db, owner, project_id, task)
+            approval = record.get("approval")
+        else:
+            failure = required_candidate_failure(task, state)
+            if failure is not None:
+                check = await candidate_approval_check(db, owner, project_id, task, failure)
+                approval = state.get("candidate_approval")
+                reason = "The existing proposal requires a matching saved-snapshot baseline and exact candidate test."
     # Only the owner receives archived diffs; the previous patch is retained, not reactivated.
     return {"project_id": str(project_id), "job_id": str(job_id), "task_id": str(task.id),
         "snapshot_id": str(task.snapshot_id), "current": current, "patch_status": task.patch_status,
         "current_patch": task.patch, "investigation": saved, "can_generate": can_generate, "reason": reason,
         "revision_id": record["id"] if record else None,
         "approval_check": check.model_dump(mode="json") if check else None,
-        "approval": record.get("approval") if record else None,
+        "approval": approval,
         "history": [{"id": row["id"], "parent_job_id": row["parent_job_id"], "created_at": row["created_at"],
             "parent_sha256": row["parent_candidate"]["proposed_sha256"], "proposed_sha256": row["proposed_sha256"],
             "parent_diff": row["parent_patch"]["diff"]} for row in state["revisions"]]}

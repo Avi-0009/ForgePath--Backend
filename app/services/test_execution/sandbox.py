@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
+from app.core.config import settings
 from app.services.workspace import (
     EXCLUDED_DIRECTORIES,
     WorkspaceAccessDenied,
@@ -272,6 +273,8 @@ def _run_prepared_snapshot(
         )
 
     image, test_command = configuration
+    if runner == "pytest" and settings.project_test_pytest_image_id is not None:
+        image = settings.project_test_pytest_image_id
 
     memory_limit = "768m" if runner == "go" else "512m"
     workspace_limit = "384m" if runner == "go" else "128m"
@@ -309,6 +312,8 @@ def _run_prepared_snapshot(
         *(["--interactive"] if streamed else []),
         "--network",
         "none",
+        "--cgroupns",
+        "private",
         "--read-only",
         "--cap-drop",
         "ALL",

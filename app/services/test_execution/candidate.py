@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.models.project_review import ProjectReview
 from app.models.project_review_task import ProjectReviewTask
@@ -65,7 +66,8 @@ async def resolve_candidate(db: AsyncSession, owner: UUID, project_id: UUID,
                             snapshot_id: UUID, identity: CandidateIdentity) -> ResolvedCandidate:
     """Repeat TL02 eligibility and integrity checks at submission AND claim."""
     task = ProjectReviewTask
-    row = (await db.scalars(select(task).join(ProjectReview, ProjectReview.id == task.review_id).where(
+    row = (await db.scalars(select(task).options(load_only(task.id, task.path, task.plan, task.patch, raiseload=True))
+        .join(ProjectReview, ProjectReview.id == task.review_id).where(
         task.id == identity.task_id, task.user_id == owner,
         task.project_id == project_id, task.snapshot_id == snapshot_id,
         ProjectReview.user_id == owner, ProjectReview.project_id == project_id,

@@ -16,7 +16,7 @@ from app.api.dependencies import get_current_user
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.project import Project
-from app.models.project_review_task import ProjectReviewTask
+from app.models.project_review_task import ProjectReviewTask, requires_bound_candidate_approval
 from app.models.user import User
 from app.services.project_snapshots import (
     MAX_SNAPSHOT_BYTES,
@@ -155,6 +155,9 @@ async def upload_project_snapshot(
                 approved_tasks,
                 ((source.relative_path, source.content) for source in payload.files),
             )
+            if any(task.id in applied_ids and requires_bound_candidate_approval(task)
+                   and (patch_precondition is None or task.id != patch_precondition[0]) for task in approved_tasks):
+                raise HTTPException(409, "Synchronize the exact test-approved patch with its application precondition.")
             if patch_precondition is not None and patch_precondition[0] not in applied_ids:
                 raise HTTPException(409, "The exact approved patch was not present in the submitted source.")
 

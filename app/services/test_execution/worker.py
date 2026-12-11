@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import or_, select, update
 
+from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.project import Project
 from app.models.project_test_job import ProjectTestJob, TestWorkerSlot
@@ -94,7 +95,7 @@ async def claim_job(worker_id: str) -> UUID | None:
         ).where(
             ProjectTestJob.status == "queued", Project.user_id == ProjectTestJob.user_id,
         ).order_by(ProjectTestJob.created_at, ProjectTestJob.id)
-            .with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
+            .with_for_update(of=ProjectTestJob, skip_locked=True).limit(1))).scalar_one_or_none()
         if job is None:
             return None
         if job.cancel_requested_at is not None:
@@ -184,11 +185,13 @@ async def process_once(worker_id: str | None = None) -> bool:
         target, candidate_data = job.execution_target, job.candidate
 
     try:
+        if runner not in settings.project_test_allowed_runners:
+            raise ProjectTestConfigurationError("This test runner is unavailable on this worker.")
         async with SessionLocal() as db:
-            project = (await db.execute(select(Project).where(
+            project = await db.scalar(select(Project.id).where(
                 Project.id == project_id, Project.user_id == user_id,
                 Project.status == "ready",
-            ))).scalar_one_or_none()
+            ))
         manifest = await asyncio.to_thread(read_snapshot_manifest, user_id, project_id)
         if project is None or manifest is None or (manifest.snapshot_id, manifest.sha256) != (snapshot_id, sha):
             await _finish(job_id, worker_id, status="stale",

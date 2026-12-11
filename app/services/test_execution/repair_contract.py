@@ -133,18 +133,34 @@ def evaluate_repair(parent, current, failure_name: str) -> ApprovalCheck:
                              parent_job_id=getattr(parent, "id", None))
     if parent is None or current is None:
         return deny("A completed new test of the exact repair is required.")
-    if (parent.id == current.id or parent.execution_target != "proposed_patch" or current.execution_target != "proposed_patch"
-            or parent.user_id != current.user_id or parent.project_id != current.project_id
-            or parent.snapshot_id != current.snapshot_id or parent.snapshot_sha256 != current.snapshot_sha256
+    if (parent.execution_target != "proposed_patch"
             or parent.candidate_task_id != current.candidate_task_id
             or parent.candidate_relative_path != current.candidate_relative_path
             or parent.candidate_original_sha256 != current.candidate_original_sha256
-            or parent.candidate_proposed_sha256 == current.candidate_proposed_sha256
+            or parent.candidate_proposed_sha256 == current.candidate_proposed_sha256):
+        return deny("Test identity, timing, runner or timeout differs from the investigated attempt.")
+    return _evaluate_pytest_improvement(parent, current, failure_name)
+
+
+def evaluate_saved_snapshot_patch(baseline, current, failure_name: str) -> ApprovalCheck:
+    if baseline is None or baseline.execution_target != "saved_snapshot" or current is None:
+        return ApprovalCheck(reason="Run the matching saved snapshot before testing the exact proposal.",
+                             job_id=getattr(current, "id", None))
+    return _evaluate_pytest_improvement(baseline, current, failure_name)
+
+
+def _evaluate_pytest_improvement(parent, current, failure_name: str) -> ApprovalCheck:
+    def deny(reason):
+        return ApprovalCheck(reason=reason, job_id=current.id, parent_job_id=parent.id)
+
+    if (parent.id == current.id or current.execution_target != "proposed_patch"
+            or parent.user_id != current.user_id or parent.project_id != current.project_id
+            or parent.snapshot_id != current.snapshot_id or parent.snapshot_sha256 != current.snapshot_sha256
             or parent.runner != "pytest" or current.runner != parent.runner
             or current.timeout_seconds != parent.timeout_seconds
             or parent.status != "failed" or parent.exit_code != 1 or current.exit_code not in (0, 1)
             or parent.finished_at is None or _time(current.created_at) <= _time(parent.finished_at)):
-        return deny("Test identity, timing, runner or timeout differs from the investigated attempt.")
+        return deny("Test identity, timing, runner or timeout differs from the comparison attempt.")
     before, after = summarize_job(parent), summarize_job(current)
     if (before.state != "parsed" or after.state != "parsed" or before.format != "pytest" or after.format != "pytest"
             or not before.failure_list_complete or not after.failure_list_complete or before.counts is None or after.counts is None):

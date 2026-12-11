@@ -17,6 +17,19 @@ class CompletionQuota(RequestQuota):
     global_output_tokens: PositiveInt | None = None
 
 
+class TestBoundPatchPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposed_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    failure_name: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("failure_name")
+    @classmethod
+    def validate_node_id(cls, value: str) -> str:
+        if ".py::" not in value or not value.isprintable():
+            raise ValueError("A test-bound patch requires an exact pytest node ID")
+        return value
+
+
 class Settings(BaseSettings):
     platform_completion_quota: CompletionQuota | None = None
     platform_embedding_quota: RequestQuota | None = None
@@ -139,6 +152,9 @@ class Settings(BaseSettings):
     project_snapshot_global_quota_bytes: PositiveInt | None = None
     project_review_submissions_enabled: bool = True
     project_test_submissions_enabled: bool = True
+    project_test_allowed_runners: frozenset[Literal["pytest", "npm", "go"]] = frozenset({"pytest", "npm", "go"})
+    project_test_pytest_image_id: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    project_test_bound_patch_tasks: dict[UUID, TestBoundPatchPolicy] = Field(default_factory=dict, max_length=50)
     forgepath_private_beta_emails: list[EmailStr] = Field(default_factory=list, max_length=4)
     project_review_heartbeat_path: str | None = None
 

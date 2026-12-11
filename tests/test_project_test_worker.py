@@ -105,6 +105,30 @@ def test_stale_snapshot_is_never_executed(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_worker_rejects_preexisting_job_for_disabled_runner(tmp_path, monkeypatch):
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("An unsupported runner must not read source or call Docker")
+
+    async def scenario():
+        async with database(tmp_path, monkeypatch) as (sessions, owner, project, source):
+            async with sessions() as db:
+                job = await routes.submit_job(project, routes.SubmitTestJob(
+                    request_id=uuid4(), expected_snapshot_id=source.snapshot_id,
+                    runner="npm", approval="run",
+                ), owner, db)
+            monkeypatch.setattr(worker.settings, "project_test_allowed_runners", frozenset({"pytest"}))
+            monkeypatch.setattr(worker, "read_snapshot_manifest", unexpected_call)
+            monkeypatch.setattr(worker, "execute_project_tests", unexpected_call)
+            assert await worker.process_once("worker-pytest-only") is True
+            async with sessions() as db:
+                saved = await routes.get_job(project, job.id, owner, db)
+                assert saved.status == "error"
+                assert saved.error_message == "This test runner is unavailable on this worker."
+                assert saved.lease_expires_at is None
+
+    asyncio.run(scenario())
+
+
 def test_worker_availability_during_execution_and_after_interruption(tmp_path, monkeypatch):
     from threading import Event
     from contextlib import suppress

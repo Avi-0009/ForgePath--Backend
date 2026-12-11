@@ -1,4 +1,5 @@
 """Deterministic repair and test-gate contracts; no real model, sandbox or database."""
+import asyncio
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -6,15 +7,18 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
+from app.core.config import TestBoundPatchPolicy as BoundPatchPolicy
+from app.services.test_execution import repair_workflow
 from app.services.test_execution.failure_investigation import (
     InvestigationSelection, InvestigationResult, build_context, context_digest, validate_diagnosis,
 )
 from app.services.test_execution.result_analysis import build_analysis
 from app.services.test_execution.repair_contract import (
     RepairRequest, SavedInvestigation, RepairUnavailable, source_pair, repair_prompt,
-    validate_proposal, validate_saved, evaluate_repair,
+    validate_proposal, validate_saved, evaluate_repair, evaluate_saved_snapshot_patch,
 )
 
 NOW = datetime.now(timezone.utc)
@@ -161,3 +165,103 @@ def test_no_evidence_or_wrong_selected_failure_is_not_approval():
     assert not evaluate_repair(None, new, SELECTED).eligible
     assert not evaluate_repair(old, new, "unknown.py::test_unknown").eligible
     assert not evaluate_repair(old, new, OTHER).eligible
+
+
+def original_proposal_runs():
+    baseline, candidate = pair()
+    baseline.execution_target = "saved_snapshot"
+    baseline.candidate_claimed = False
+    return baseline, candidate
+
+
+@pytest.mark.parametrize("changed", ["scope", "timeout", "timing", "truncated", "different_failure", "new_failure"])
+def test_original_proposal_requires_a_complete_matched_baseline_and_target_fix(changed):
+    baseline, candidate = original_proposal_runs()
+    assert evaluate_saved_snapshot_patch(baseline, candidate, SELECTED).eligible
+    if changed == "scope":
+        baseline.project_id = uuid4()
+    elif changed == "timeout":
+        baseline.timeout_seconds = 10
+    elif changed == "timing":
+        baseline.finished_at = candidate.created_at
+    elif changed == "truncated":
+        baseline.stdout_truncated = True
+    elif changed == "different_failure":
+        candidate.stdout = report([(SELECTED, "target still fails")], 31)
+    else:
+        candidate.stdout = report([("tests/test_other.py::test_regression", "failed")], 31)
+    assert not evaluate_saved_snapshot_patch(baseline, candidate, SELECTED).eligible
+
+
+def test_existing_proposal_binds_exact_evidence_and_rechecks_before_export(monkeypatch):
+    baseline, candidate = original_proposal_runs()
+    patch = {"relative_path": candidate.candidate_relative_path, "original_sha256": candidate.candidate_original_sha256,
+             "proposed_sha256": candidate.candidate_proposed_sha256}
+    task = SimpleNamespace(id=candidate.candidate_task_id, snapshot_id=candidate.snapshot_id,
+                           path=candidate.candidate_relative_path, patch_status="ready",
+                           patched_at=baseline.created_at, patch=dict(patch), repair_workflow=None)
+    owner, project = candidate.user_id, candidate.project_id
+    monkeypatch.setattr(repair_workflow.settings, "project_test_bound_patch_tasks", {
+        task.id: BoundPatchPolicy(proposed_sha256=patch["proposed_sha256"], failure_name=SELECTED),
+    })
+    monkeypatch.setattr(repair_workflow, "read_snapshot_manifest", lambda *args, **kwargs:
+                        SimpleNamespace(snapshot_id=task.snapshot_id, sha256=candidate.snapshot_sha256))
+
+    async def resolve(db, found_owner, found_project, snapshot_id, identity):
+        assert (found_owner, found_project, snapshot_id, identity.task_id) == (owner, project, task.snapshot_id, task.id)
+        assert identity.proposed_sha256 == patch["proposed_sha256"]
+
+    latest = candidate
+
+    async def matching(*args):
+        return latest
+
+    async def before(db, found_candidate):
+        assert found_candidate.user_id == owner
+        return baseline
+
+    async def found_project(*args):
+        return SimpleNamespace(status="ready")
+
+    async def found_job(*args):
+        return candidate
+
+    async def found_task(*args):
+        return task
+
+    monkeypatch.setattr(repair_workflow, "resolve_candidate", resolve)
+    monkeypatch.setattr(repair_workflow, "latest_matching_attempt", matching)
+    monkeypatch.setattr(repair_workflow, "prior_saved_snapshot_attempt", before)
+    monkeypatch.setattr(repair_workflow, "owned_project", found_project)
+    monkeypatch.setattr(repair_workflow, "owned_job", found_job)
+    monkeypatch.setattr(repair_workflow, "owned_task", found_task)
+
+    async def verify():
+        nonlocal latest
+        preview = await repair_workflow.get_repair_state(None, owner, project, candidate.id)
+        assert preview["revision_id"] is None and preview["approval_check"]["eligible"]
+        assert preview["current_patch"] == patch and not preview["can_generate"]
+        for job_id, acknowledge in ((None, False), (baseline.id, True), (candidate.id, False)):
+            with pytest.raises(HTTPException) as exc:
+                await repair_workflow.bind_repair_approval(None, owner, project, task, job_id, acknowledge)
+            assert exc.value.status_code == 409
+            assert task.repair_workflow is None
+        assert await repair_workflow.bind_repair_approval(None, owner, project, task, candidate.id, True)
+        assert not await repair_workflow.bind_repair_approval(None, owner, project, task, candidate.id, True)
+        assert task.patch == patch and task.repair_workflow["revisions"] == []
+        receipt = task.repair_workflow["candidate_approval"]
+        assert receipt["evidence"]["job_id"] == str(candidate.id)
+        assert receipt["evidence"]["parent_job_id"] == str(baseline.id)
+        assert receipt["evidence"]["remaining_failures"] == [OTHER]
+        task.patch_status = "approved"
+        await repair_workflow.require_repair_export(None, owner, project, task)
+
+        # A bound receipt stays mandatory even when rollout configuration is removed.
+        with monkeypatch.context() as temporary:
+            temporary.setattr(repair_workflow.settings, "project_test_bound_patch_tasks", {})
+            latest = SimpleNamespace(**{**vars(candidate), "id": uuid4()})
+            with pytest.raises(HTTPException) as exc:
+                await repair_workflow.require_repair_export(None, owner, project, task)
+            assert exc.value.status_code == 409
+
+    asyncio.run(verify())

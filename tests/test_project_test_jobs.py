@@ -121,6 +121,20 @@ def test_job_conflicts_and_stale_snapshot(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_disallowed_runner_is_rejected_before_snapshot_access(tmp_path, monkeypatch):
+    monkeypatch.setattr(routes.settings, "project_test_allowed_runners", frozenset({"pytest"}))
+    monkeypatch.setattr(routes, "read_snapshot_manifest", lambda *_: pytest.fail("Unexpected snapshot read"))
+
+    async def scenario():
+        async with database(tmp_path) as (sessions, user, project), sessions() as db:
+            with pytest.raises(HTTPException) as error:
+                await routes.submit_job(project, payload(uuid4(), runner="npm"), user, db)
+            assert error.value.status_code == 422
+            assert await routes.list_jobs(project, user, db, limit=25, offset=0) == []
+
+    asyncio.run(scenario())
+
+
 def test_foreign_job_access_is_hidden(tmp_path, monkeypatch):
     source = manifest(monkeypatch)
     async def scenario():

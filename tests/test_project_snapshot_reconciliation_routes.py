@@ -14,7 +14,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.v1.routes import project_snapshots as routes
-from app.core.config import settings
+from app.core.config import TestBoundPatchPolicy as BoundPatchPolicy, settings
 from app.services import project_snapshots as storage
 from app.services.snapshot_publication import read_pending, read_pointer
 
@@ -161,6 +161,20 @@ def test_upload_marks_exact_approved_patch_as_applied(scenario):
     assert s.db.commits == 1
     assert s.db.saved_project.snapshot_publication_id == snapshot_id
     assert storage.read_snapshot_manifest(s.owner, s.project_id).snapshot_id == snapshot_id
+
+
+def test_upload_cannot_reconcile_test_bound_patch_without_rechecking_evidence(scenario, monkeypatch):
+    s = scenario
+    old = old_snapshot(s)
+    monkeypatch.setattr(settings, "project_test_bound_patch_tasks", {
+        s.task.id: BoundPatchPolicy(proposed_sha256=s.task.patch["proposed_sha256"],
+                                    failure_name="tests/test_main.py::test_main"),
+    })
+    with pytest.raises(HTTPException) as exc:
+        upload(s, old.snapshot_id)
+    assert exc.value.status_code == 409 and "application precondition" in exc.value.detail
+    assert s.db.commits == 0 and s.task.patch_status == "approved"
+    assert storage.read_snapshot_manifest(s.owner, s.project_id) == old
 
 
 def test_upload_rejects_changed_expected_base_snapshot(scenario):

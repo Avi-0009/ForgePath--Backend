@@ -19,7 +19,13 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.config import settings
 from app.db.base import Base
+
+
+def requires_bound_candidate_approval(task) -> bool:
+    workflow = getattr(task, "repair_workflow", None) or {}
+    return task.id in settings.project_test_bound_patch_tasks or "candidate_approval" in workflow
 
 
 class ProjectReviewTask(Base):
@@ -200,7 +206,7 @@ class ProjectReviewTask(Base):
 
     @property
     def repair_requires_test_approval(self) -> bool:
-        return bool(self.repair_workflow and self.repair_workflow.get("revisions"))
+        return bool((self.repair_workflow or {}).get("revisions")) or requires_bound_candidate_approval(self)
 
     patch_error: Mapped[str | None] = mapped_column(
         String(300),

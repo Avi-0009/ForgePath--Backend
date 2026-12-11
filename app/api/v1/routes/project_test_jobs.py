@@ -31,7 +31,7 @@ from app.models.user import User
 from app.services.project_snapshots import SnapshotConfigurationError, SnapshotValidationError, read_snapshot_manifest
 
 from app.services.test_execution.candidate import CandidateChanged, CandidateIdentity, resolve_candidate
-from app.services.test_execution.evidence import PatchEvidence, build_evidence, latest_matching_attempt
+from app.services.test_execution.evidence import PatchEvidence, build_evidence, latest_matching_attempt, prior_saved_snapshot_attempt
 from app.services.test_execution.result_analysis import JobAnalysis, build_analysis
 
 router = APIRouter(prefix="/projects", tags=["Project Test Jobs"])
@@ -162,6 +162,8 @@ async def submit_job(project_id: UUID, payload: SubmitTestJob,
         return previous
     if not settings.project_test_submissions_enabled:
         raise HTTPException(503, "Test Lab execution is unavailable on this deployment.")
+    if payload.runner not in settings.project_test_allowed_runners:
+        raise HTTPException(422, "This test runner is unavailable on this deployment.")
     if project.status != "ready":
         raise HTTPException(409, "Project is not ready for execution.")
     manifest = await current_manifest(user.id, project_id)
@@ -229,18 +231,7 @@ async def get_job_analysis(project_id: UUID, job_id: UUID,
     """Read historical output, never execute or modify a job or proposal."""
     response.headers["Cache-Control"] = "no-store"
     job = await get_job(project_id, job_id, user, db)
-    baseline = None
-    if job.execution_target == "proposed_patch":
-        # Do not substitute a later run, a different proposal, or a prior passing
-        # run when the most recent matching prior attempt was inconclusive.
-        baseline = (await db.scalars(owned_jobs(user.id, project_id).where(
-            ProjectTestJob.execution_target == "saved_snapshot",
-            ProjectTestJob.snapshot_id == job.snapshot_id,
-            ProjectTestJob.snapshot_sha256 == job.snapshot_sha256,
-            ProjectTestJob.runner == job.runner,
-            ProjectTestJob.timeout_seconds == job.timeout_seconds,
-            ProjectTestJob.created_at < job.created_at,
-        ).order_by(ProjectTestJob.created_at.desc(), ProjectTestJob.id.desc()).limit(1))).one_or_none()
+    baseline = await prior_saved_snapshot_attempt(db, job) if job.execution_target == "proposed_patch" else None
     return build_analysis(job, baseline)
 
 
