@@ -11,9 +11,13 @@
 
 ForgePath turns a local folder into a versioned engineering workspace. The API accepts an owned snapshot, records review findings and tracks a proposed fix from planning through sandbox tests and human approval. The browser holds permission to the original folder. Uploaded project IDs identify database records and private snapshots.
 
-The hosted beta runs the API on Render and PostgreSQL on Neon. The API and database health endpoints respond on the public deployment. Durable source storage and hosted review and test workers are outstanding. Use the local stack for a persistent engineering workflow.
+The private hosted deployment runs the API and review worker on Render, stores uploaded snapshots and job evidence in Neon PostgreSQL, and serves the frontend on Vercel. A dedicated Azure worker runs hosted pytest jobs in an isolated Docker sandbox during operator-controlled windows. The verified Stockroom workflow covered the saved baseline, exact candidate, test-bound approval, browser-local patch application, snapshot synchronization and final pytest run.
 
 Set `PROJECT_REVIEW_SUBMISSIONS_ENABLED=false` and `PROJECT_TEST_SUBMISSIONS_ENABLED=false` on deployments without their respective workers. Disabled submissions return HTTP 503 for new jobs. Existing history remains available. Keep `FORGEPATH_ALLOW_DIRECT_PROJECT_TESTS=false` on the hosted API.
+
+Hosted Test Lab requires the private access allowlist and `PROJECT_TEST_ALLOWED_RUNNERS=["pytest"]`. Bring up the worker and confirm its heartbeat before opening submissions. To close a window, pause submissions, verify the queue is drained and cleanup is complete, then stop the worker. The operator can deallocate the Azure VM once the worker is idle.
+
+Investigation history defaults to SQLite for local development. The hosted Render deployment currently uses that filesystem-backed store, and a live probe confirmed loss across a redeploy. The PostgreSQL conversation backend can be selected after the history migration and a reviewed cutover. Snapshots and test evidence already persist independently in PostgreSQL.
 
 ## Architecture
 
@@ -71,6 +75,7 @@ Supply configuration locally. Keep the same database and private snapshot direct
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | Compose database name, role, password and published port. Match the local API URL. |
 | `PROJECT_SNAPSHOT_DIRECTORY` | Absolute private path such as `C:\ForgePathData\snapshots`. Keep it outside uploaded folders. |
 | `FORGEPATH_CONVERSATION_DB` | Optional private SQLite conversation database path |
+| `PROJECT_CONVERSATION_BACKEND` | `sqlite` by default. Select `postgresql` after applying migration `8c74f20a1d93` and reviewing existing SQLite history. |
 | `JWT_SECRET_KEY`, `PASSWORD_RESET_SECRET_KEY` | Independent server secrets of at least 32 characters each |
 | `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_DAYS` | HS256 and session lifetimes |
 | `CORS_ORIGINS`, `TRUSTED_HOSTS`, `REFRESH_COOKIE_SECURE` | Allowed browser origins, host names and HTTPS-only refresh cookie policy |

@@ -147,6 +147,7 @@ class Settings(BaseSettings):
     workspace_root_owners: dict[str, UUID] = Field(default_factory=dict)
     project_snapshot_directory: str | None = None
     project_snapshot_backend: Literal["filesystem", "postgresql"] = "filesystem"
+    project_conversation_backend: Literal["sqlite", "postgresql"] = "sqlite"
     project_snapshot_uploads_enabled: bool = True
     project_snapshot_owner_quota_bytes: PositiveInt | None = None
     project_snapshot_global_quota_bytes: PositiveInt | None = None

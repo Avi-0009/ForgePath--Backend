@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 
 from app.services import project_conversations as store
+from app.core.config import settings
 
 
 @pytest.fixture(autouse=True)
@@ -21,6 +22,17 @@ def result():
             "evidence_links": [{"path": "src/auth.py", "quote": "def login():", "start_line": 1,
                                 "end_line": 1, "verification_status": "source_quote_verified"}],
             "findings": [], "gaps": [], "follow_up_questions": []}
+
+
+def test_postgresql_mode_fails_closed_and_leaves_existing_sqlite_history(monkeypatch):
+    owner, project, snapshot, sha = ids()
+    saved = store.create_thread(owner, project, snapshot, sha)
+    with monkeypatch.context() as configured:
+        configured.setattr(settings, "project_conversation_backend", "postgresql")
+        configured.setattr(settings, "database_url", "sqlite+aiosqlite:///:memory:")
+        with pytest.raises(store.ConversationStorageError, match="storage is unavailable"):
+            store.list_threads(owner, project, snapshot, sha)
+    assert store.list_threads(owner, project, snapshot, sha)[0]["id"] == saved["id"]
 
 
 def test_create_list_and_history_survive_new_connection():

@@ -1,9 +1,7 @@
 """Bounded, owner-scoped investigation conversations stored outside source snapshots.
 
-Uses only Python's sqlite3. No migrations, database credentials, vector queries,
-or AI calls are required for history. The server-side database contains questions,
-model reports, and verified evidence quotes in plaintext; operators must secure
-and back up the configured FORGEPATH_CONVERSATION_DB directory accordingly.
+Local SQLite and hosted PostgreSQL share the same history contract. Both store
+questions, model reports and verified evidence quotes as private server data.
 
 Never accept a filesystem path from an HTTP request. All scopes are server-side
 UUID values and every operation scopes by authenticated owner AND project.
@@ -17,8 +15,14 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from uuid import UUID, uuid4
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.config import settings
+from app.db.postgres_sync import postgres_sync_engine
 
 MAX_THREADS_PER_PROJECT = 40
 MAX_TURNS_PER_THREAD = 20
@@ -55,7 +59,7 @@ def _db_file() -> Path:
 
 
 @contextmanager
-def _connection():
+def _sqlite_connection():
     path = _db_file()
     conn: sqlite3.Connection | None = None
     try:
@@ -109,7 +113,54 @@ def _connection():
             conn.close()
 
 
-def _row(conn: sqlite3.Connection, owner: UUID, project: UUID, thread: UUID) -> sqlite3.Row:
+class _PostgresConversationConnection:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, statement, params=()):
+        # Statements are static, with question marks used only for bind parameters.
+        return self.conn.exec_driver_sql(statement.replace("?", "%s"), params).mappings()
+
+    def commit(self):
+        self.conn.commit()
+
+    def rollback(self):
+        self.conn.rollback()
+
+
+@lru_cache(maxsize=1)
+def _postgres_engine():
+    return postgres_sync_engine(settings.database_url)
+
+
+@contextmanager
+def _connection(*, consistent_read=False):
+    if settings.project_conversation_backend == "sqlite":
+        with _sqlite_connection() as conn:
+            if consistent_read:
+                conn.execute("BEGIN")
+            yield conn
+        return
+    try:
+        with _postgres_engine().connect() as raw:
+            raw.execution_options(isolation_level="REPEATABLE READ" if consistent_read else "READ COMMITTED")
+            raw.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
+            yield _PostgresConversationConnection(raw)
+    except (SQLAlchemyError, ValueError):
+        raise ConversationStorageError("Conversation history storage is unavailable") from None
+
+
+def _begin_write(conn, owner: UUID, project: UUID):
+    if isinstance(conn, sqlite3.Connection):
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        # One transaction-scoped lock per owner and project, including when
+        # there are no threads yet. No lock survives the model call.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+                     (f"forgepath:conversation:{owner}:{project}",))
+
+
+def _row(conn, owner: UUID, project: UUID, thread: UUID):
     result = conn.execute(
         "SELECT * FROM forgepath_conversation_threads WHERE id = ? AND owner_id = ? AND project_id = ?",
         (str(thread), str(owner), str(project)),
@@ -119,7 +170,7 @@ def _row(conn: sqlite3.Connection, owner: UUID, project: UUID, thread: UUID) -> 
     return result
 
 
-def _turns(conn: sqlite3.Connection, thread_id: str) -> list[dict]:
+def _turns(conn, thread_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT ordinal, question, report_json, created_at FROM forgepath_conversation_turns "
         "WHERE thread_id = ? ORDER BY ordinal", (thread_id,),
@@ -129,7 +180,7 @@ def _turns(conn: sqlite3.Connection, thread_id: str) -> list[dict]:
             for row in rows]
 
 
-def _public_thread(row: sqlite3.Row, snapshot_id: UUID, snapshot_sha: str) -> dict:
+def _public_thread(row, snapshot_id: UUID, snapshot_sha: str) -> dict:
     return {
         "id": row["id"], "project_id": row["project_id"],
         "snapshot_id": row["snapshot_id"], "title": row["title"],
@@ -152,16 +203,16 @@ def list_threads(owner: UUID, project: UUID, snapshot_id: UUID, snapshot_sha: st
 def create_thread(owner: UUID, project: UUID, snapshot_id: UUID, snapshot_sha: str) -> dict:
     with _connection() as conn:
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn, owner, project)
             if conn.execute(
                 "SELECT 1 FROM forgepath_deleted_conversation_projects WHERE owner_id = ? AND project_id = ?",
                 (str(owner), str(project)),
             ).fetchone():
                 raise ConversationNotFound("Project conversation storage has been deleted")
             count = conn.execute(
-                "SELECT COUNT(*) FROM forgepath_conversation_threads WHERE owner_id = ? AND project_id = ?",
+                "SELECT COUNT(*) AS thread_count FROM forgepath_conversation_threads WHERE owner_id = ? AND project_id = ?",
                 (str(owner), str(project)),
-            ).fetchone()[0]
+            ).fetchone()["thread_count"]
             if count >= MAX_THREADS_PER_PROJECT:
                 raise ConversationLimit("Maximum conversations reached for this project; delete an old conversation")
             thread_id = str(uuid4())
@@ -182,7 +233,7 @@ def create_thread(owner: UUID, project: UUID, snapshot_id: UUID, snapshot_sha: s
 
 def get_thread(owner: UUID, project: UUID, thread: UUID,
                snapshot_id: UUID, snapshot_sha: str) -> dict:
-    with _connection() as conn:
+    with _connection(consistent_read=True) as conn:
         row = _row(conn, owner, project, thread)
         return {**_public_thread(row, snapshot_id, snapshot_sha), "turns": _turns(conn, row["id"])}
 
@@ -195,10 +246,12 @@ def purge_project_conversations(owner: UUID, project: UUID) -> None:
     """
     with _connection() as conn:
         try:
-            conn.execute("PRAGMA secure_delete = ON")
-            conn.execute("BEGIN IMMEDIATE")
+            if isinstance(conn, sqlite3.Connection):
+                conn.execute("PRAGMA secure_delete = ON")
+            _begin_write(conn, owner, project)
             conn.execute(
-                "INSERT OR IGNORE INTO forgepath_deleted_conversation_projects (owner_id, project_id) VALUES (?, ?)",
+                "INSERT INTO forgepath_deleted_conversation_projects (owner_id, project_id) VALUES (?, ?) "
+                "ON CONFLICT (owner_id, project_id) DO NOTHING",
                 (str(owner), str(project)),
             )
             conn.execute(
@@ -214,7 +267,7 @@ def purge_project_conversations(owner: UUID, project: UUID) -> None:
 def delete_thread(owner: UUID, project: UUID, thread: UUID) -> None:
     with _connection() as conn:
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn, owner, project)
             _row(conn, owner, project, thread)
             conn.execute("DELETE FROM forgepath_conversation_threads WHERE id = ? AND owner_id = ? AND project_id = ?",
                          (str(thread), str(owner), str(project)))
@@ -229,7 +282,7 @@ def reserve_turn(owner: UUID, project: UUID, thread: UUID, snapshot_id: UUID,
     """Atomically prevent two charged model requests using the same thread revision."""
     with _connection() as conn:
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn, owner, project)
             row = _row(conn, owner, project, thread)
             if row["snapshot_id"] != str(snapshot_id) or row["snapshot_sha"] != snapshot_sha:
                 raise ConversationConflict("Snapshot changed. Start a new conversation for the current snapshot")
@@ -254,9 +307,11 @@ def reserve_turn(owner: UUID, project: UUID, thread: UUID, snapshot_id: UUID,
 
 def cancel_turn(owner: UUID, project: UUID, thread: UUID, reservation: str) -> None:
     with _connection() as conn:
+        _begin_write(conn, owner, project)
         conn.execute("UPDATE forgepath_conversation_threads SET pending_id = NULL, pending_until = NULL "
                      "WHERE id = ? AND owner_id = ? AND project_id = ? AND pending_id = ?",
                      (str(thread), str(owner), str(project), reservation))
+        conn.commit()
 
 
 def finish_turn(owner: UUID, project: UUID, thread: UUID, reservation: str,
@@ -267,7 +322,7 @@ def finish_turn(owner: UUID, project: UUID, thread: UUID, reservation: str,
         raise ConversationLimit("Investigation result exceeds the conversation storage limit")
     with _connection() as conn:
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn, owner, project)
             row = _row(conn, owner, project, thread)
             if (row["pending_id"] != reservation or row["revision"] != expected_revision
                     or row["snapshot_id"] != str(snapshot_id) or row["snapshot_sha"] != snapshot_sha):
@@ -281,8 +336,10 @@ def finish_turn(owner: UUID, project: UUID, thread: UUID, reservation: str,
                          "title = CASE WHEN revision = 0 THEN ? ELSE title END, "
                          "pending_id = NULL, pending_until = NULL WHERE id = ? AND owner_id = ? AND project_id = ?",
                          (ordinal, now, question.strip()[:90], str(thread), str(owner), str(project)))
+            saved = {**_public_thread(_row(conn, owner, project, thread), snapshot_id, snapshot_sha),
+                     "turns": _turns(conn, str(thread))}
             conn.commit()
-            return get_thread(owner, project, thread, snapshot_id, snapshot_sha)
+            return saved
         except Exception:
             conn.rollback()
             raise

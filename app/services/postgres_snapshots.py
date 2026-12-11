@@ -6,11 +6,11 @@ import json
 from functools import lru_cache
 
 from pydantic import ValidationError
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
+from app.db.postgres_sync import postgres_sync_engine
 from app.models.project import Project
 from app.models.project_snapshot import ProjectSnapshot
 from app.services.project_snapshots import (
@@ -29,21 +29,10 @@ class SnapshotQuotaExceeded(ValueError):
 
 @lru_cache(maxsize=1)
 def _reader():
-    url = make_url(settings.database_url)
-    if url.get_backend_name() != "postgresql":
-        raise SnapshotConfigurationError("PostgreSQL snapshot storage requires PostgreSQL")
-    query = dict(url.query)
-    ssl = query.pop("ssl", None)
-    if ssl is not None:
-        if "sslmode" in query and query["sslmode"] != ssl:
-            raise SnapshotConfigurationError("Conflicting PostgreSQL SSL modes")
-        query["sslmode"] = ssl
-    return create_engine(
-        url.set(drivername="postgresql+psycopg", query=query),
-        hide_parameters=True,
-        pool_size=2, max_overflow=0, pool_timeout=5, pool_pre_ping=True,
-        connect_args={"connect_timeout": 5},
-    )
+    try:
+        return postgres_sync_engine(settings.database_url)
+    except ValueError as exc:
+        raise SnapshotConfigurationError(str(exc)) from None
 
 
 def _owned(owner, project, *columns):
